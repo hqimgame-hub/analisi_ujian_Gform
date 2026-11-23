@@ -22,6 +22,30 @@ export interface ReportTestCaseResult {
   details?: Record<string, any>;
 }
 
+export interface TeacherStudentScoreExportItem {
+  rank: number;
+  nisn: string;
+  nis?: string;
+  name: string;
+  className: string;
+  score: number;
+  passingGrade: number;
+  isPassed: boolean;
+  scoreStatus?: string;
+}
+
+export interface TeacherStudentScoresExcelParams {
+  packageTitle: string;
+  packageCode?: string;
+  subjectName: string;
+  passingGrade: number;
+  classFilterLabel: string;
+  isOverall: boolean;
+  students: TeacherStudentScoreExportItem[];
+  schoolProfile?: SchoolProfile;
+  teacherName?: string;
+}
+
 export interface ReportTestSuiteResult {
   passed: boolean;
   totalTests: number;
@@ -1941,42 +1965,267 @@ export class ExportService {
   }
 
   /**
-   * Export Item Analysis Report to Excel
+   * Export Item Analysis Report to Excel with rich metadata, class scope, distractor breakdowns, and pedagogical advice
    */
   public static exportItemAnalysisExcel(
     tryoutTitle: string,
     subjectName: string,
-    questionAnalysisList: QuestionAnalysisResult[]
-  ) {
+    questionAnalysisList: QuestionAnalysisResult[],
+    classLabel?: string,
+    schoolProfile?: SchoolProfile
+  ): string {
+    const prof = this.resolveSchoolProfile(schoolProfile);
     const workbook = XLSX.utils.book_new();
-    const rows = questionAnalysisList.map((qa, idx) => ({
-      'No Soal': qa.questionNumber || idx + 1,
-      'Kode Soal': qa.uniqueCode,
-      'Teks Soal': qa.questionText,
-      'Kunci Jawaban': qa.correctAnswer,
-      'Total Siswa Menjawab': qa.totalRespondents,
-      'Jumlah Benar': qa.correctCount,
-      'Jumlah Salah': qa.incorrectCount,
-      'Tidak Menjawab / Kosong': qa.unansweredCount,
-      '% Benar': `${qa.correctPercentage}%`,
-      '% Salah': `${qa.incorrectPercentage}%`,
-      '% Kosong': `${qa.unansweredPercentage}%`,
-      'Tingkat Kesukaran (p)': Number(qa.difficultyIndex.toFixed(2)),
-      'Kategori Kesukaran': qa.difficultyCategory,
-      'Daya Pembeda (D)': Number(qa.discriminationIndex.toFixed(2)),
-      'Kategori Daya Pembeda': qa.discriminationCategory,
-      'Pilihan A': qa.distractorCounts?.A || 0,
-      'Pilihan B': qa.distractorCounts?.B || 0,
-      'Pilihan C': qa.distractorCounts?.C || 0,
-      'Pilihan D': qa.distractorCounts?.D || 0,
-      'Pilihan E': qa.distractorCounts?.E || 0,
-      'Pilihan Kosong': qa.distractorCounts?.KOSONG || 0,
-      'Status Soal': qa.reviewRecommendation,
-    }));
-    const sheet = XLSX.utils.json_to_sheet(rows);
-    XLSX.utils.book_append_sheet(workbook, sheet, 'Analisis Butir Soal');
+
+    const scopeLabel = classLabel || 'Semua Kelas (Keseluruhan)';
+    const rows: (string | number)[][] = [
+      [prof.name || 'SISTEM ANALISIS UJIAN SEKOLAH'],
+      [`LAPORAN ANALISIS BUTIR SOAL & PSIKOMETRI - ${tryoutTitle.toUpperCase()}`],
+      [`Mata Pelajaran: ${subjectName} | Lingkup: ${scopeLabel}`],
+      [`Pedoman Pedagogis: Daya Pembeda (D >= 0.30 Baik) · Tingkat Kesukaran (0.30 <= p <= 0.70 Sedang) | Tanggal Unduh: ${new Date().toLocaleDateString('id-ID')}`],
+      [], // baris kosong
+    ];
+
+    // Header tabel
+    rows.push([
+      'No Soal',
+      'Kode Butir',
+      'Teks Soal',
+      'Kunci',
+      'Total Siswa',
+      'Jml Benar',
+      'Jml Salah',
+      'Kosong',
+      '% Benar',
+      '% Salah',
+      'Tingkat Kesukaran (p)',
+      'Kategori Kesukaran',
+      'Daya Pembeda (D)',
+      'Kategori Daya Pembeda',
+      'Pilihan A',
+      'Pilihan B',
+      'Pilihan C',
+      'Pilihan D',
+      'Pilihan E',
+      'Pilihan Kosong',
+      'Status Mutu Soal',
+      'Catatan Pedagogis / Rekomendasi',
+    ]);
+
+    questionAnalysisList.forEach((qa, idx) => {
+      rows.push([
+        qa.questionNumber || (idx + 1),
+        qa.uniqueCode || `SOAL-${idx + 1}`,
+        qa.questionText || '-',
+        qa.correctAnswer || '-',
+        qa.totalRespondents || 0,
+        qa.correctCount || 0,
+        qa.incorrectCount || 0,
+        qa.unansweredCount || 0,
+        `${qa.correctPercentage}%`,
+        `${qa.incorrectPercentage}%`,
+        Number(qa.difficultyIndex.toFixed(2)),
+        qa.difficultyCategory || '-',
+        Number(qa.discriminationIndex.toFixed(2)),
+        qa.discriminationCategory || '-',
+        qa.distractorCounts?.A || 0,
+        qa.distractorCounts?.B || 0,
+        qa.distractorCounts?.C || 0,
+        qa.distractorCounts?.D || 0,
+        qa.distractorCounts?.E || 0,
+        qa.distractorCounts?.KOSONG || 0,
+        qa.reviewRecommendation || 'Valid',
+        qa.pedagogicalNote || (qa.reviewRecommendation === 'Needs Review' ? 'Perlu direvisi/ditelaah daya pembeda atau distraktornya' : 'Mutu butir soal baik untuk bank soal'),
+      ]);
+    });
+
+    // Statistik ringkasan
+    rows.push([]);
+    const totalQ = questionAnalysisList.length;
+    const avgDisc = totalQ > 0
+      ? Number((questionAnalysisList.reduce((acc, q) => acc + q.discriminationIndex, 0) / totalQ).toFixed(2))
+      : 0;
+    const avgDiff = totalQ > 0
+      ? Number((questionAnalysisList.reduce((acc, q) => acc + q.difficultyIndex, 0) / totalQ).toFixed(2))
+      : 0;
+    const validCount = questionAnalysisList.filter(q => q.reviewRecommendation === 'Good / Valid Question' || q.reviewRecommendation?.toLowerCase().includes('good')).length;
+    const reviewCount = totalQ - validCount;
+
+    rows.push(['RINGKASAN PSIKOMETRI BUTIR SOAL', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '']);
+    rows.push(['Total Butir Soal Teranalisis', totalQ, '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '']);
+    rows.push(['Rata-Rata Daya Pembeda (D)', avgDisc, '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '']);
+    rows.push(['Rata-Rata Tingkat Kesukaran (p)', avgDiff, '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '']);
+    rows.push(['Soal Berkualitas Baik (Diterima)', `${validCount} Soal (${totalQ > 0 ? Math.round((validCount / totalQ) * 100) : 0}%)`, '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '']);
+    rows.push(['Soal Perlu Telaah / Revisi', `${reviewCount} Soal (${totalQ > 0 ? Math.round((reviewCount / totalQ) * 100) : 0}%)`, '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '', '']);
+
+    const ws = XLSX.utils.aoa_to_sheet(rows);
+
+    // Atur lebar kolom
+    ws['!cols'] = [
+      { wch: 8 },  // No
+      { wch: 14 }, // Kode
+      { wch: 45 }, // Teks Soal
+      { wch: 8 },  // Kunci
+      { wch: 12 }, // Total Siswa
+      { wch: 12 }, // Benar
+      { wch: 12 }, // Salah
+      { wch: 10 }, // Kosong
+      { wch: 10 }, // % Benar
+      { wch: 10 }, // % Salah
+      { wch: 18 }, // p
+      { wch: 18 }, // Kat p
+      { wch: 18 }, // D
+      { wch: 20 }, // Kat D
+      { wch: 10 }, // A
+      { wch: 10 }, // B
+      { wch: 10 }, // C
+      { wch: 10 }, // D
+      { wch: 10 }, // E
+      { wch: 12 }, // Kosong
+      { wch: 22 }, // Status
+      { wch: 45 }, // Catatan
+    ];
+
+    XLSX.utils.book_append_sheet(workbook, ws, 'Analisis_Butir_Soal');
     const safeTitle = tryoutTitle.replace(/[^a-zA-Z0-9_-]/g, '_');
-    const fileName = `Analisis_Butir_Soal_${safeTitle}.xlsx`;
+    const safeSub = subjectName.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const safeScope = scopeLabel.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const fileName = `Analisis_Butir_Soal_${safeSub}_${safeTitle}_${safeScope}_${new Date().toISOString().slice(0, 10)}.xlsx`;
+    XLSX.writeFile(workbook, fileName);
+    return fileName;
+  }
+
+  /**
+   * Ekspor Nilai Siswa Guru ke format Microsoft Excel (.xlsx) yang rapi & siap edit
+   * Mendukung filter kelas spesifik maupun unduh keseluruhan (semua kelas)
+   */
+  public static exportTeacherStudentScoresExcel(params: TeacherStudentScoresExcelParams): string {
+    const {
+      packageTitle,
+      packageCode,
+      subjectName,
+      passingGrade,
+      classFilterLabel,
+      isOverall,
+      students,
+      schoolProfile,
+      teacherName,
+    } = params;
+
+    const prof = this.resolveSchoolProfile(schoolProfile);
+    const workbook = XLSX.utils.book_new();
+
+    // Helper untuk membuat sheet nilai untuk daftar siswa tertentu
+    const createSheetForStudents = (studentList: TeacherStudentScoreExportItem[], sheetTitle: string) => {
+      const rows: (string | number)[][] = [
+        [prof.name || 'SISTEM ANALISIS UJIAN SEKOLAH'],
+        [`DAFTAR HASIL NILAI SISWA - ${packageTitle.toUpperCase()}`],
+        [`Mata Pelajaran: ${subjectName} | KKTP/KKM: ${passingGrade} | Lingkup: ${sheetTitle}`],
+        [`Guru Pengampu: ${teacherName || '-'} | Tanggal Unduh: ${new Date().toLocaleDateString('id-ID')}`],
+        [], // baris kosong
+      ];
+
+      // Header kolom tabel
+      const headerRow: (string | number)[] = [
+        'No / Rank',
+        'NISN',
+        'NIS',
+        'Nama Siswa',
+        'Kelas / Rombel',
+        'Nilai Ujian',
+        'KKTP / KKM',
+        'Status Kelulusan',
+        'Selisih KKTP',
+        'Keterangan',
+      ];
+      rows.push(headerRow);
+
+      // Data siswa
+      studentList.forEach((std, idx) => {
+        const diff = std.score - passingGrade;
+        const diffStr = diff > 0 ? `+${diff.toFixed(1)}` : diff.toFixed(1);
+        const row: (string | number)[] = [
+          std.rank || (idx + 1),
+          std.nisn ? `'${std.nisn}` : '-',
+          std.nis ? `'${std.nis}` : '-',
+          std.name,
+          std.className || '-',
+          std.score,
+          passingGrade,
+          std.isPassed ? 'TUNTAS' : 'REMEDIAL',
+          diffStr,
+          std.scoreStatus || (std.isPassed ? 'Mencapai KKTP' : 'Perlu Remedial / Bimbingan'),
+        ];
+        rows.push(row);
+      });
+
+      // Baris statistik di bagian bawah
+      rows.push([]);
+      const totalCount = studentList.length;
+      const scoresList = studentList.map(s => s.score);
+      const avg = totalCount > 0 ? Number((scoresList.reduce((a, b) => a + b, 0) / totalCount).toFixed(1)) : 0;
+      const highest = totalCount > 0 ? Math.max(...scoresList) : 0;
+      const lowest = totalCount > 0 ? Math.min(...scoresList) : 0;
+      const passedCount = studentList.filter(s => s.isPassed).length;
+      const remedialCount = totalCount - passedCount;
+      const passRate = totalCount > 0 ? Math.round((passedCount / totalCount) * 100) : 0;
+
+      rows.push(['RINGKASAN STATISTIK ROMBEL', '', '', '', '', '', '', '', '', '']);
+      rows.push(['Total Peserta Didik', totalCount, '', '', '', '', '', '', '', '']);
+      rows.push(['Rata-Rata Nilai', avg, '', '', '', '', '', '', '', '']);
+      rows.push(['Nilai Tertinggi', highest, '', '', '', '', '', '', '', '']);
+      rows.push(['Nilai Terendah', lowest, '', '', '', '', '', '', '', '']);
+      rows.push(['Jumlah Tuntas KKTP', `${passedCount} Siswa (${passRate}%)`, '', '', '', '', '', '', '', '']);
+      rows.push(['Jumlah Remedial', `${remedialCount} Siswa (${100 - passRate}%)`, '', '', '', '', '', '', '', '']);
+
+      const ws = XLSX.utils.aoa_to_sheet(rows);
+
+      // Kolom auto-lebar
+      ws['!cols'] = [
+        { wch: 10 }, // Rank
+        { wch: 16 }, // NISN
+        { wch: 14 }, // NIS
+        { wch: 32 }, // Nama Siswa
+        { wch: 16 }, // Kelas
+        { wch: 13 }, // Nilai
+        { wch: 13 }, // KKM
+        { wch: 18 }, // Status
+        { wch: 14 }, // Selisih
+        { wch: 28 }, // Keterangan
+      ];
+
+      return ws;
+    };
+
+    if (isOverall) {
+      // 1. Sheet Master Keseluruhan
+      const mainWs = createSheetForStudents(students, 'Semua Kelas (Keseluruhan Rombel)');
+      XLSX.utils.book_append_sheet(workbook, mainWs, 'Rekap_Semua_Kelas');
+
+      // 2. Tab sheet per rombel untuk kenyamanan guru
+      const uniqueClasses = Array.from(new Set(students.map(s => s.className).filter(Boolean))).sort();
+      uniqueClasses.forEach(clsName => {
+        const clsStudents = students
+          .filter(s => s.className === clsName)
+          .map((st, i) => ({ ...st, rank: i + 1 }));
+        if (clsStudents.length > 0) {
+          const clsWs = createSheetForStudents(clsStudents, `Kelas ${clsName}`);
+          const safeSheetName = `Kelas_${clsName.replace(/[^a-zA-Z0-9]/g, '_')}`.slice(0, 31);
+          XLSX.utils.book_append_sheet(workbook, clsWs, safeSheetName);
+        }
+      });
+    } else {
+      // Hanya 1 sheet untuk kelas terpilih
+      const ws = createSheetForStudents(students, classFilterLabel);
+      const safeSheetName = classFilterLabel.replace(/[^a-zA-Z0-9]/g, '_').slice(0, 31);
+      XLSX.utils.book_append_sheet(workbook, ws, safeSheetName);
+    }
+
+    const safeSub = subjectName.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const safePkg = (packageCode || packageTitle).replace(/[^a-zA-Z0-9_-]/g, '_');
+    const safeScope = isOverall ? 'Semua_Kelas' : classFilterLabel.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const fileName = `Rekap_Nilai_${safeSub}_${safePkg}_${safeScope}_${new Date().toISOString().slice(0, 10)}.xlsx`;
+
     XLSX.writeFile(workbook, fileName);
     return fileName;
   }

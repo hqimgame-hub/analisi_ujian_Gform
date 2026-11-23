@@ -3,10 +3,11 @@ import {
   FolderKanban, FileSpreadsheet, ExternalLink, RefreshCw,
   CheckCircle2, AlertCircle, Calendar, School, BookOpen,
   Award, Sparkles, X, ChevronRight, ChevronLeft, Link as LinkIcon, Check, Users,
-  Layers, LayoutGrid, SlidersHorizontal
+  Layers, LayoutGrid, SlidersHorizontal, Trash2
 } from 'lucide-react';
 import { ExamPackage, ClassRoom, Subject, User, Tryout } from '../../types/database';
 import { DatabaseService } from '../../services/database';
+import { ConfirmDialog } from '../ConfirmDialog';
 
 interface GuruSumatifAssessmentsSectionProps {
   dbService: DatabaseService;
@@ -113,6 +114,83 @@ export const GuruSumatifAssessmentsSection: React.FC<GuruSumatifAssessmentsSecti
     formUrl: string;
   } | null>(null);
 
+  // State untuk Konfirmasi Hapus Tautan Google Form & Sheet
+  const [deleteLinkModalData, setDeleteLinkModalData] = useState<{
+    pkg: ExamPackage;
+    subjectId: string;
+    subjectName: string;
+    linkType: 'SHEET' | 'FORM' | 'ALL';
+  } | null>(null);
+
+  const confirmDeleteLink = () => {
+    if (!deleteLinkModalData) return;
+    const { pkg, subjectId, subjectName, linkType } = deleteLinkModalData;
+
+    try {
+      const allTo = dbService.getTryouts() || [];
+      const matchTryout = allTo.find(t => t.packageId === pkg.id && t.subjectId === subjectId);
+      const pkgSubItem = (pkg.subjects || []).find(s => s.subjectId === subjectId);
+
+      let newSheet = pkgSubItem?.googleSheetUrl || matchTryout?.googleSheetUrl || '';
+      let newForm = pkgSubItem?.googleFormUrl || matchTryout?.googleFormUrl || '';
+
+      if (linkType === 'SHEET' || linkType === 'ALL') {
+        newSheet = '';
+      }
+      if (linkType === 'FORM' || linkType === 'ALL') {
+        newForm = '';
+      }
+
+      // 1. Update subject slot di exam_packages
+      dbService.updateExamPackageSubject(
+        pkg.id,
+        subjectId,
+        {
+          googleSheetUrl: newSheet,
+          googleFormUrl: newForm,
+          syncStatus: newSheet ? 'SYNCED' : 'PENDING',
+        },
+        currentUser
+      );
+
+      // 2. Update Tryout terkait
+      if (matchTryout) {
+        dbService.updateTryout(
+          matchTryout.id,
+          {
+            googleSheetUrl: newSheet,
+            googleFormUrl: newForm,
+            ...(linkType === 'SHEET' || linkType === 'ALL' ? { selectedQuestionColumns: undefined } : {}),
+          },
+          currentUser
+        );
+      }
+
+      // Update state jika modal edit sedang terbuka
+      if (editingItem && editingItem.pkgId === pkg.id && editingItem.subjectId === subjectId) {
+        setEditingItem({
+          ...editingItem,
+          sheetUrl: newSheet,
+          formUrl: newForm,
+        });
+      }
+
+      let toastMsg = `Tautan ${subjectName} berhasil diperbarui.`;
+      if (linkType === 'SHEET') {
+        toastMsg = `Tautan Google Spreadsheet respons untuk ${subjectName} berhasil dihapus dari wadah.`;
+      } else if (linkType === 'FORM') {
+        toastMsg = `Tautan Google Form soal untuk ${subjectName} berhasil dihapus dari wadah.`;
+      } else {
+        toastMsg = `Seluruh tautan (Form & Spreadsheet) untuk ${subjectName} berhasil dihapus dari wadah.`;
+      }
+
+      onShowToast(toastMsg);
+      setDeleteLinkModalData(null);
+    } catch (err: any) {
+      alert(`Gagal menghapus tautan: ${err.message}`);
+    }
+  };
+
   const totalAllPackages = effectivePackages.length;
   const completedPackagesCount = packagesWithStats.filter(p => p.isComplete).length;
   const overallProgressPct = totalAllPackages > 0
@@ -185,8 +263,9 @@ export const GuruSumatifAssessmentsSection: React.FC<GuruSumatifAssessmentsSecti
         dbService.updateTryout(
           matchTryout.id,
           {
-            googleSheetUrl: cleanSheet || undefined,
-            googleFormUrl: cleanForm || undefined,
+            googleSheetUrl: cleanSheet,
+            googleFormUrl: cleanForm,
+            ...(cleanSheet ? {} : { selectedQuestionColumns: undefined }),
             title: `${pkg.title} - ${editingItem.subjectName}`,
             assessmentType: pkg.assessmentType,
             targetClassIds: targetClassIds.length > 0 ? targetClassIds : undefined,
@@ -444,17 +523,34 @@ export const GuruSumatifAssessmentsSection: React.FC<GuruSumatifAssessmentsSecti
               )}
             </div>
 
-            <div className="pt-2 flex items-center justify-end">
+            <div className="pt-2 flex items-center justify-end gap-1.5">
               {hasForm ? (
-                <a
-                  href={subItem.googleFormUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="px-3 py-1.5 text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/60 rounded-lg border border-indigo-200 dark:border-indigo-800 flex items-center gap-1.5 transition-colors"
-                >
-                  <span>Buka Form Soal</span>
-                  <ExternalLink className="w-3 h-3" />
-                </a>
+                <>
+                  <a
+                    href={subItem.googleFormUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="px-3 py-1.5 text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/60 rounded-lg border border-indigo-200 dark:border-indigo-800 flex items-center gap-1.5 transition-colors"
+                  >
+                    <span>Buka Form Soal</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setDeleteLinkModalData({
+                        pkg,
+                        subjectId: subItem.subjectId,
+                        subjectName: subItem.subjectName,
+                        linkType: 'FORM',
+                      })
+                    }
+                    className="p-1.5 text-xs text-rose-600 hover:text-rose-700 hover:bg-rose-50 dark:hover:bg-rose-950/60 rounded-lg border border-transparent hover:border-rose-200 dark:hover:border-rose-800 transition-colors cursor-pointer"
+                    title="Hapus Link Google Form Soal Ini"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </>
               ) : (
                 <span className="text-[11px] text-slate-400">Dapat ditautkan melalui tombol Tautkan</span>
               )}
@@ -482,17 +578,34 @@ export const GuruSumatifAssessmentsSection: React.FC<GuruSumatifAssessmentsSecti
               )}
             </div>
 
-            <div className="pt-2 flex items-center justify-end">
+            <div className="pt-2 flex items-center justify-end gap-1.5">
               {hasSheet ? (
-                <a
-                  href={subItem.googleSheetUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="px-3 py-1.5 text-xs font-semibold text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/60 rounded-lg border border-emerald-200 dark:border-emerald-800 flex items-center gap-1.5 transition-colors"
-                >
-                  <span>Buka Spreadsheet</span>
-                  <ExternalLink className="w-3 h-3" />
-                </a>
+                <>
+                  <a
+                    href={subItem.googleSheetUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="px-3 py-1.5 text-xs font-semibold text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/60 rounded-lg border border-emerald-200 dark:border-emerald-800 flex items-center gap-1.5 transition-colors"
+                  >
+                    <span>Buka Spreadsheet</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setDeleteLinkModalData({
+                        pkg,
+                        subjectId: subItem.subjectId,
+                        subjectName: subItem.subjectName,
+                        linkType: 'SHEET',
+                      })
+                    }
+                    className="p-1.5 text-xs text-rose-600 hover:text-rose-700 hover:bg-rose-50 dark:hover:bg-rose-950/60 rounded-lg border border-transparent hover:border-rose-200 dark:border-rose-800 transition-colors cursor-pointer"
+                    title="Hapus Link Google Spreadsheet Respons Ini"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </>
               ) : (
                 <span className="text-[11px] text-amber-500">Belum ada tautan spreadsheet</span>
               )}
@@ -520,6 +633,25 @@ export const GuruSumatifAssessmentsSection: React.FC<GuruSumatifAssessmentsSecti
               <LinkIcon className="w-3.5 h-3.5 text-indigo-600" />
               <span>{hasSheet ? 'Ganti Tautan' : 'Tautkan Sheet / Form'}</span>
             </button>
+
+            {(hasSheet || hasForm) && (
+              <button
+                type="button"
+                onClick={() =>
+                  setDeleteLinkModalData({
+                    pkg,
+                    subjectId: subItem.subjectId,
+                    subjectName: subItem.subjectName,
+                    linkType: 'ALL',
+                  })
+                }
+                className="px-3 py-2 bg-white dark:bg-slate-800 hover:bg-rose-50 dark:hover:bg-rose-950/50 border border-slate-200 hover:border-rose-300 dark:border-slate-700 dark:hover:border-rose-800 rounded-xl text-xs font-bold text-rose-600 dark:text-rose-400 flex items-center gap-1.5 cursor-pointer shadow-2xs transition-colors"
+                title="Hapus seluruh tautan form & spreadsheet jika ada kesalahan tempel"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Hapus Tautan</span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -994,58 +1126,129 @@ export const GuruSumatifAssessmentsSection: React.FC<GuruSumatifAssessmentsSecti
 
             <form onSubmit={handleSaveLink} className="space-y-3.5 text-xs">
               <div className="space-y-1">
-                <label className="font-semibold text-slate-700 dark:text-slate-300">
-                  Tautan Google Spreadsheet Respons Siswa *
-                </label>
+                <div className="flex items-center justify-between">
+                  <label className="font-semibold text-slate-700 dark:text-slate-300">
+                    Tautan Google Spreadsheet Respons Siswa
+                  </label>
+                  {editingItem.sheetUrl && (
+                    <button
+                      type="button"
+                      onClick={() => setEditingItem({ ...editingItem, sheetUrl: '' })}
+                      className="text-[11px] text-rose-600 dark:text-rose-400 hover:underline flex items-center gap-1 font-bold cursor-pointer"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                      <span>Kosongkan</span>
+                    </button>
+                  )}
+                </div>
                 <input
                   type="url"
-                  required
                   value={editingItem.sheetUrl}
                   onChange={e => setEditingItem({ ...editingItem, sheetUrl: e.target.value })}
                   placeholder="https://docs.google.com/spreadsheets/d/..."
-                  className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-slate-800 dark:text-slate-200"
+                  className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-slate-800 dark:text-slate-200 font-mono text-xs"
                 />
                 <span className="text-[10px] text-slate-400 block">
-                  Pastikan spreadsheet diatur minimal <em>&apos;Anyone with the link can view&apos;</em> agar data respon siswa dapat disinkronkan secara otomatis.
+                  Pastikan spreadsheet diatur minimal <em>&apos;Anyone with the link can view&apos;</em>. Kosongkan jika ada kesalahan tempel link.
                 </span>
               </div>
 
               <div className="space-y-1">
-                <label className="font-semibold text-slate-700 dark:text-slate-300">
-                  Tautan Google Form Soal (Opsional)
-                </label>
+                <div className="flex items-center justify-between">
+                  <label className="font-semibold text-slate-700 dark:text-slate-300">
+                    Tautan Google Form Soal (Opsional)
+                  </label>
+                  {editingItem.formUrl && (
+                    <button
+                      type="button"
+                      onClick={() => setEditingItem({ ...editingItem, formUrl: '' })}
+                      className="text-[11px] text-rose-600 dark:text-rose-400 hover:underline flex items-center gap-1 font-bold cursor-pointer"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                      <span>Kosongkan</span>
+                    </button>
+                  )}
+                </div>
                 <input
                   type="url"
                   value={editingItem.formUrl}
                   onChange={e => setEditingItem({ ...editingItem, formUrl: e.target.value })}
                   placeholder="https://forms.google.com/..."
-                  className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-slate-800 dark:text-slate-200"
+                  className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-slate-800 dark:text-slate-200 font-mono text-xs"
                 />
               </div>
 
               <div className="p-3 bg-emerald-50 dark:bg-emerald-950/30 rounded-xl border border-emerald-200 dark:border-emerald-900 text-[11px] text-emerald-800 dark:text-emerald-300 leading-relaxed">
-                <strong>Catatan Ujian Resmi:</strong> Seluruh asesmen SAS &amp; SAT dikelola murni berbasis respons Google Form &amp; Sheet. Setelah menyimpan tautan, Anda dapat langsung mengklik tombol <em>&apos;Tarik Respons&apos;</em> untuk mengimpor nilai dan menganalisis ketuntasan KKTP.
+                <strong>Catatan Ujian Resmi:</strong> Seluruh asesmen SAS &amp; SAT dikelola murni berbasis respons Google Form &amp; Sheet. Jika ada kesalahan link, Anda dapat mengosongkan link atau menghapusnya kapan saja.
               </div>
 
-              <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-200 dark:border-slate-800">
-                <button
-                  type="button"
-                  onClick={() => setEditingItem(null)}
-                  className="px-4 py-2 border border-slate-200 dark:border-slate-700 rounded-xl font-semibold cursor-pointer text-slate-600 dark:text-slate-300"
-                >
-                  Batal
-                </button>
-                <button
-                  type="submit"
-                  className="px-5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl font-bold cursor-pointer shadow-sm"
-                >
-                  Simpan Tautan
-                </button>
+              <div className="flex items-center justify-between gap-2 pt-3 border-t border-slate-200 dark:border-slate-800">
+                {(editingItem.sheetUrl || editingItem.formUrl) ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const pkg = effectivePackages.find(p => p.id === editingItem.pkgId);
+                      if (pkg) {
+                        setDeleteLinkModalData({
+                          pkg,
+                          subjectId: editingItem.subjectId,
+                          subjectName: editingItem.subjectName,
+                          linkType: 'ALL',
+                        });
+                      }
+                    }}
+                    className="px-3.5 py-2 bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/50 dark:hover:bg-rose-900/60 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 rounded-xl font-bold cursor-pointer flex items-center gap-1.5 transition-colors text-xs"
+                    title="Hapus tautan form dan spreadsheet sekaligus dari wadah"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Hapus Tautan dari Wadah</span>
+                  </button>
+                ) : <div />}
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setEditingItem(null)}
+                    className="px-4 py-2 border border-slate-200 dark:border-slate-700 rounded-xl font-semibold cursor-pointer text-slate-600 dark:text-slate-300"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="submit"
+                    className="px-5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl font-bold cursor-pointer shadow-sm"
+                  >
+                    Simpan Tautan
+                  </button>
+                </div>
               </div>
             </form>
           </div>
         </div>
       )}
+
+      {/* ── MODAL KONFIRMASI HAPUS TAUTAN WADAH ── */}
+      <ConfirmDialog
+        isOpen={deleteLinkModalData !== null}
+        variant="danger"
+        title={`Hapus ${
+          deleteLinkModalData?.linkType === 'SHEET'
+            ? 'Link Spreadsheet Respons'
+            : deleteLinkModalData?.linkType === 'FORM'
+            ? 'Link Google Form Soal'
+            : 'Tautan Google Form & Spreadsheet'
+        }?`}
+        message={`Apakah Anda yakin ingin menghapus tautan ${
+          deleteLinkModalData?.linkType === 'SHEET'
+            ? 'Google Spreadsheet respons'
+            : deleteLinkModalData?.linkType === 'FORM'
+            ? 'Google Form soal'
+            : 'Google Form dan Spreadsheet'
+        } untuk mata pelajaran "${deleteLinkModalData?.subjectName}" pada wadah "${deleteLinkModalData?.pkg.title}"? Anda dapat menempelkan tautan baru kapan saja jika ada kesalahan tempel.`}
+        confirmText="Hapus Tautan"
+        cancelText="Batal"
+        onConfirm={confirmDeleteLink}
+        onCancel={() => setDeleteLinkModalData(null)}
+      />
     </div>
   );
 };

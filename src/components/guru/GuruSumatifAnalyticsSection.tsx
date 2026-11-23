@@ -10,7 +10,7 @@ import {
 import { ExamPackage, ClassRoom, Subject, Student, Score, Question, Answer, Material, Competency, Tryout, User } from '../../types/database';
 import { SumatifAnalyticsService, TeacherSumatifAnalytics } from '../../services/sumatifAnalytics';
 import { AnalyticsService, QuestionAnalysisResult } from '../../services/analytics';
-import { ExportService } from '../../services/export';
+import { ExportService, TeacherStudentScoreExportItem } from '../../services/export';
 import { DatabaseService } from '../../services/database';
 import { GoogleIntegrationService } from '../../services/googleIntegration';
 
@@ -403,6 +403,64 @@ export const GuruSumatifAnalyticsSection: React.FC<GuruSumatifAnalyticsSectionPr
     });
   }, [analytics, classFilter, kktpStatusFilter, searchStudent, students, targetClassesForPackage]);
 
+  // Handler Ekspor Nilai Siswa ke Excel (.xlsx) dengan Filter Rombel & Keseluruhan
+  const handleExportScoresExcel = (specificClassId?: string) => {
+    if (!analytics || analytics.studentRankings.length === 0) {
+      onShowToast('Tidak ada data nilai siswa untuk diekspor.');
+      return;
+    }
+
+    const effClassFilter = specificClassId !== undefined ? specificClassId : classFilter;
+    const isOverall = effClassFilter === 'ALL';
+    const targetClassObj = targetClassesForPackage.find(c => c.id === effClassFilter);
+    const scopeLabel = isOverall ? 'Semua Kelas (Keseluruhan)' : (targetClassObj?.name ? `Kelas ${targetClassObj.name}` : 'Kelas Terpilih');
+
+    // Filter siswa sesuai kelas yang dipilih (atau semua siswa jika ALL)
+    let exportStudents = analytics.studentRankings;
+    if (!isOverall) {
+      exportStudents = analytics.studentRankings.filter(s => {
+        const studentObj = students.find(st => st.id === s.studentId);
+        if (studentObj) return studentObj.classId === effClassFilter;
+        return targetClassObj && s.className === targetClassObj.name;
+      });
+    }
+
+    if (exportStudents.length === 0) {
+      onShowToast(`Tidak ada siswa terdata untuk ${scopeLabel}.`);
+      return;
+    }
+
+    const exportItems: TeacherStudentScoreExportItem[] = exportStudents.map((s, idx) => {
+      const studentObj = students.find(st => st.id === s.studentId);
+      return {
+        rank: isOverall ? s.rank : (idx + 1),
+        nisn: s.nisn || studentObj?.nisn || '',
+        nis: studentObj?.nis || '',
+        name: s.studentName,
+        className: s.className || targetClassObj?.name || '-',
+        score: s.score,
+        passingGrade: analytics.passingGrade,
+        isPassed: s.isPassed,
+        scoreStatus: s.isPassed ? 'TUNTAS KKTP' : 'REMEDIAL',
+      };
+    });
+
+    const schoolProf = dbService?.getSchoolProfile();
+    const fileName = ExportService.exportTeacherStudentScoresExcel({
+      packageTitle: activePackage?.title || 'Asesmen Sumatif',
+      packageCode: activePackage?.code,
+      subjectName: effectiveSubject?.name || 'Mata Pelajaran',
+      passingGrade: analytics.passingGrade,
+      classFilterLabel: scopeLabel,
+      isOverall,
+      students: exportItems,
+      schoolProfile: schoolProf,
+      teacherName: currentUser?.name,
+    });
+
+    onShowToast(`Laporan Nilai Siswa Excel ('${fileName}') berhasil diunduh!`);
+  };
+
   // Handler Export CSV Nilai Siap Rapor
   const handleExportCsv = () => {
     if (!analytics || filteredStudentRankings.length === 0) {
@@ -659,17 +717,20 @@ export const GuruSumatifAnalyticsSection: React.FC<GuruSumatifAnalyticsSectionPr
       onShowToast('Tidak ada data butir soal untuk diunduh.');
       return;
     }
-    const pkgTitle = activePackage ? `${activePackage.code}_${activePackage.title}` : 'Asesmen_Sumatif';
-    const subName = effectiveSubject?.name || 'Mata_Pelajaran';
+    const pkgTitle = activePackage ? `${activePackage.code} - ${activePackage.title}` : 'Asesmen Sumatif';
+    const subName = effectiveSubject?.name || 'Mata Pelajaran';
     const activeCls = classes.find(c => c.id === psychometricsClassFilter);
-    const classSuffix = activeCls ? `_${activeCls.name.replace(/\s+/g, '_')}` : '_Semua_Kelas';
+    const classScope = activeCls ? `Kelas ${activeCls.name}` : 'Semua Kelas (Keseluruhan)';
+    const schoolProf = dbService?.getSchoolProfile();
 
-    ExportService.exportItemAnalysisExcel(
-      `${pkgTitle}${classSuffix}`,
+    const fileName = ExportService.exportItemAnalysisExcel(
+      pkgTitle,
       subName,
-      questionAnalysisResults
+      questionAnalysisResults,
+      classScope,
+      schoolProf
     );
-    onShowToast(`Laporan Analisis Butir Soal Excel (${subName}) berhasil diunduh!`);
+    onShowToast(`Laporan Analisis Butir Soal Excel ('${fileName}') berhasil diunduh!`);
   };
 
   // EMPTY STATE: Jika belum ada wadah SAS / SAT yang dibuat
@@ -887,7 +948,7 @@ export const GuruSumatifAnalyticsSection: React.FC<GuruSumatifAnalyticsSectionPr
                     Filter Analisis Rombel / Kelas:
                   </span>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <select
                     value={summaryClassFilter}
                     onChange={e => setSummaryClassFilter(e.target.value)}
@@ -900,6 +961,15 @@ export const GuruSumatifAnalyticsSection: React.FC<GuruSumatifAnalyticsSectionPr
                       </option>
                     ))}
                   </select>
+                  <button
+                    type="button"
+                    onClick={() => handleExportScoresExcel(summaryClassFilter)}
+                    className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-2xs transition-colors shrink-0"
+                    title="Unduh Rekapitulasi Nilai Siswa ke Excel (.xlsx)"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Unduh Nilai Excel (.xlsx)</span>
+                  </button>
                 </div>
               </div>
 
@@ -1839,14 +1909,26 @@ export const GuruSumatifAnalyticsSection: React.FC<GuruSumatifAnalyticsSectionPr
               </p>
             </div>
 
-            <button
-              type="button"
-              onClick={handleExportCsv}
-              className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold flex items-center gap-2 cursor-pointer transition-colors shadow-xs shrink-0"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span>Ekspor Rekap CSV / Excel</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => handleExportScoresExcel(classFilter)}
+                className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold flex items-center gap-2 cursor-pointer transition-colors shadow-xs shrink-0"
+                title="Unduh Rekapitulasi Nilai Siswa ke Excel (.xlsx) rapi & siap edit"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Unduh Nilai Excel (.xlsx)</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleExportCsv}
+                className="px-3 py-2 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors shrink-0"
+                title="Ekspor cadangan format CSV"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5 text-slate-500" />
+                <span>CSV</span>
+              </button>
+            </div>
           </div>
 
           {/* Filter Bar Interaktif: Rombel Target & Status KKTP */}

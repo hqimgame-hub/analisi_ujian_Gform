@@ -18,7 +18,7 @@ import {
   ClassAnalyticsResult, StudentAnalyticsResult, QuestionAnalysisResult,
   AnalyticsTestSuiteResult
 } from '../services/analytics';
-import { ExportService, ReportTestSuiteResult } from '../services/export';
+import { ExportService, ReportTestSuiteResult, TeacherStudentScoreExportItem } from '../services/export';
 import { ScoringService, CalculationResult, ScoringTestCaseResult } from '../services/scoring';
 import { ExplanationService, ExplanationTestSuiteResult } from '../services/explanation';
 
@@ -406,8 +406,8 @@ export const GuruAppPage: React.FC<GuruAppPageProps> = ({ currentUser: initialUs
         allowNegativeMarking: false,
         passingGrade: 75,
       },
-      googleFormUrl: isExternal ? undefined : (newToGFormUrl.trim() || 'https://forms.google.com/sample'),
-      googleSheetUrl: isExternal ? undefined : (newToGSheetUrl.trim() || 'https://docs.google.com/spreadsheets/d/sample/edit'),
+      googleFormUrl: isExternal ? undefined : (newToGFormUrl.trim() || undefined),
+      googleSheetUrl: isExternal ? undefined : (newToGSheetUrl.trim() || undefined),
       description: newToDescription.trim() || (isExternal
         ? `Try Out Eksternal ${createdCode} (Rekap Nilai).${selectedPkg ? ` Masuk ke wadah: ${selectedPkg.title}` : ''}`
         : `Paket Ujian TryOut ${createdCode} terhubung dengan Google Form & Google Sheet.${selectedPkg ? ` Masuk ke wadah: ${selectedPkg.title}` : ''}`),
@@ -1673,9 +1673,104 @@ export const GuruAppPage: React.FC<GuruAppPageProps> = ({ currentUser: initialUs
     ? selectedTryoutId
     : (smartDefaultTryoutId || tryouts[0]?.id || '');
   const activeAnalyticsClassId = (analyticsClassFilter !== 'ALL' ? analyticsClassFilter : classes[0]?.id) || '';
-  const classAnalyticsData = (activeAnalyticsClassId && effectiveTryoutIdForClass)
-    ? dbService.getClassAnalytics(activeAnalyticsClassId, effectiveTryoutIdForClass, currentUser)
-    : null;
+
+  const classAnalyticsData = useMemo((): ClassAnalyticsResult | null => {
+    if (!effectiveTryoutIdForClass) return null;
+
+    if (analyticsClassFilter !== 'ALL' && analyticsClassFilter) {
+      return dbService.getClassAnalytics(analyticsClassFilter, effectiveTryoutIdForClass, currentUser);
+    }
+
+    // ALL (Keseluruhan Rombel yang diajar guru pada Try Out ini)
+    const targetClasses = availableClassesForActiveTryout.length > 0 ? availableClassesForActiveTryout : classes;
+    if (targetClasses.length === 0) return null;
+
+    // Kumpulkan seluruh data kelas
+    const individualClassResults = targetClasses
+      .map(c => dbService.getClassAnalytics(c.id, effectiveTryoutIdForClass, currentUser))
+      .filter((r): r is ClassAnalyticsResult => r !== null);
+
+    if (individualClassResults.length === 0) return null;
+
+    // Gabungkan studentRankings dari semua kelas
+    const allRankings: ClassAnalyticsResult['studentRankings'] = [];
+    individualClassResults.forEach(cr => {
+      cr.studentRankings.forEach(st => {
+        allRankings.push({
+          ...st,
+        });
+      });
+    });
+
+    // Urutkan nilai tertinggi ke terendah dan tentukan ulang peringkat keseluruhan
+    allRankings.sort((a, b) => b.score - a.score);
+    allRankings.forEach((st, idx) => {
+      st.rank = idx + 1;
+    });
+
+    const totalStudents = allRankings.length;
+    const scoresList = allRankings.map(s => s.score);
+    const avg = totalStudents > 0 ? Number((scoresList.reduce((a, b) => a + b, 0) / totalStudents).toFixed(1)) : 0;
+    const highest = totalStudents > 0 ? Math.max(...scoresList) : 0;
+    const lowest = totalStudents > 0 ? Math.min(...scoresList) : 0;
+
+    const midIdx = Math.floor(totalStudents / 2);
+    const median = totalStudents > 0
+      ? (totalStudents % 2 !== 0 ? scoresList[midIdx] : Number(((scoresList[midIdx - 1] + scoresList[midIdx]) / 2).toFixed(1)))
+      : 0;
+
+    const activeTO = tryouts.find(t => t.id === effectiveTryoutIdForClass);
+    const activeSub = subjects.find(s => s.id === activeTO?.subjectId);
+    const kkm = activeSub?.passingGrade || 75;
+    const passedCount = allRankings.filter(s => s.score >= kkm).length;
+    const passedPercentage = totalStudents > 0 ? Math.round((passedCount / totalStudents) * 100) : 0;
+
+    // Item analysis keseluruhan
+    const overallItemAnalysis = dbService.getQuestionAnalysis(
+      effectiveTryoutIdForClass,
+      activeTO?.subjectId || selectedSubjectId,
+      undefined,
+      currentUser
+    );
+
+    const mappedItemAnalysis = overallItemAnalysis.map(q => ({
+      questionId: q.questionId,
+      uniqueCode: q.uniqueCode,
+      questionText: q.questionText,
+      correctCount: q.correctCount,
+      incorrectCount: q.incorrectCount,
+      unansweredCount: q.unansweredCount,
+      difficultyIndex: q.difficultyIndex,
+      difficultyCategory: q.difficultyCategory,
+      discriminationIndex: q.discriminationIndex,
+      discriminationCategory: q.discriminationCategory,
+      errorRate: q.totalRespondents > 0 ? (q.incorrectCount / q.totalRespondents) : 0,
+    }));
+
+    return {
+      classId: 'ALL',
+      className: `Semua Kelas (${targetClasses.length} Kelas Target)`,
+      gradeLevel: targetClasses[0]?.gradeLevel || '-',
+      academicYearLabel: individualClassResults[0]?.academicYearLabel || '-',
+      tryoutId: effectiveTryoutIdForClass,
+      tryoutTitle: activeTO?.title || 'Try Out',
+      studentCount: totalStudents,
+      average: avg,
+      highest,
+      lowest,
+      median,
+      attainment: {
+        passedCount,
+        passedPercentage,
+        targetAttainmentCount: passedCount,
+        targetAttainmentPercentage: passedPercentage,
+      },
+      scoreDistribution: individualClassResults[0]?.scoreDistribution || [],
+      competencyAnalysis: individualClassResults[0]?.competencyAnalysis || [],
+      itemAnalysis: mappedItemAnalysis,
+      studentRankings: allRankings,
+    };
+  }, [analyticsClassFilter, effectiveTryoutIdForClass, availableClassesForActiveTryout, classes, currentUser, tryouts, subjects, selectedSubjectId]);
 
   // 3. Student Individual Analytics
   const activeStudentIdForAnalytics = selectedStudentForAnalytics || students[0]?.id || '';
@@ -3116,24 +3211,56 @@ export const GuruAppPage: React.FC<GuruAppPageProps> = ({ currentUser: initialUs
                               );
                             })()}
                             <div className="flex items-center gap-2 text-xs">
-                              <a
-                                href={to.googleFormUrl || 'https://forms.google.com'}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="flex-1 px-3 py-1.5 bg-indigo-50 dark:bg-indigo-950/60 hover:bg-indigo-100 dark:hover:bg-indigo-900 text-indigo-700 dark:text-indigo-300 font-bold text-[11px] rounded-xl border border-indigo-200 dark:border-indigo-800 flex items-center justify-center gap-1.5 transition-colors"
-                              >
-                                <ExternalLink className="w-3.5 h-3.5" />
-                                <span>Google Form Soal</span>
-                              </a>
-                              <a
-                                href={to.googleSheetUrl || 'https://docs.google.com'}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="flex-1 px-3 py-1.5 bg-emerald-50 dark:bg-emerald-950/60 hover:bg-emerald-100 dark:hover:bg-emerald-900 text-emerald-700 dark:text-emerald-300 font-bold text-[11px] rounded-xl border border-emerald-200 dark:border-emerald-800 flex items-center justify-center gap-1.5 transition-colors"
-                              >
-                                <FileSpreadsheet className="w-3.5 h-3.5" />
-                                <span>Google Sheet Respons</span>
-                              </a>
+                              <div className="flex-1 flex items-center gap-1">
+                                <a
+                                  href={to.googleFormUrl || 'https://forms.google.com'}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="flex-1 px-3 py-1.5 bg-indigo-50 dark:bg-indigo-950/60 hover:bg-indigo-100 dark:hover:bg-indigo-900 text-indigo-700 dark:text-indigo-300 font-bold text-[11px] rounded-xl border border-indigo-200 dark:border-indigo-800 flex items-center justify-center gap-1.5 transition-colors"
+                                >
+                                  <ExternalLink className="w-3.5 h-3.5" />
+                                  <span>Google Form Soal</span>
+                                </a>
+                                {to.googleFormUrl && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      dbService.updateTryout(to.id, { googleFormUrl: '' }, currentUser);
+                                      setTryouts(dbService.getTryoutsForTeacher(currentUser));
+                                      triggerToast(`Link Google Form untuk paket '${to.code}' berhasil dihapus.`);
+                                    }}
+                                    className="p-1.5 text-rose-600 hover:text-rose-700 hover:bg-rose-50 dark:hover:bg-rose-950/60 rounded-xl border border-rose-200 dark:border-rose-800 transition-colors cursor-pointer"
+                                    title="Hapus Link Google Form Soal"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                              </div>
+                              <div className="flex-1 flex items-center gap-1">
+                                <a
+                                  href={to.googleSheetUrl || 'https://docs.google.com'}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="flex-1 px-3 py-1.5 bg-emerald-50 dark:bg-emerald-950/60 hover:bg-emerald-100 dark:hover:bg-emerald-900 text-emerald-700 dark:text-emerald-300 font-bold text-[11px] rounded-xl border border-emerald-200 dark:border-emerald-800 flex items-center justify-center gap-1.5 transition-colors"
+                                >
+                                  <FileSpreadsheet className="w-3.5 h-3.5" />
+                                  <span>Google Sheet Respons</span>
+                                </a>
+                                {to.googleSheetUrl && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      dbService.updateTryout(to.id, { googleSheetUrl: '', selectedQuestionColumns: undefined }, currentUser);
+                                      setTryouts(dbService.getTryoutsForTeacher(currentUser));
+                                      triggerToast(`Link Google Sheet untuk paket '${to.code}' berhasil dihapus.`);
+                                    }}
+                                    className="p-1.5 text-rose-600 hover:text-rose-700 hover:bg-rose-50 dark:hover:bg-rose-950/60 rounded-xl border border-rose-200 dark:border-rose-800 transition-colors cursor-pointer"
+                                    title="Hapus Link Google Sheet Respons"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                              </div>
                             </div>
 
                             {/* Answer Key Status Badge */}
@@ -4464,10 +4591,11 @@ export const GuruAppPage: React.FC<GuruAppPageProps> = ({ currentUser: initialUs
                           <div className="flex items-center space-x-1.5">
                             <span className="text-slate-500 dark:text-slate-400 font-medium">Pilih Kelas:</span>
                             <select
-                              value={analyticsClassFilter === 'ALL' ? availableClassesForActiveTryout[0]?.id : analyticsClassFilter}
+                              value={analyticsClassFilter}
                               onChange={e => setAnalyticsClassFilter(e.target.value)}
                               className="bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-3 py-1.5 text-slate-800 dark:text-slate-200 font-bold focus:ring-1 focus:ring-indigo-500 cursor-pointer"
                             >
+                              <option value="ALL">Semua Kelas ({availableClassesForActiveTryout.length} Kelas Target)</option>
                               {availableClassesForActiveTryout.map(c => (
                                 <option key={c.id} value={c.id}>
                                   {c.name}
@@ -4620,6 +4748,11 @@ export const GuruAppPage: React.FC<GuruAppPageProps> = ({ currentUser: initialUs
                             </span>
                             <button
                               onClick={() => {
+                                const isOverall = analyticsClassFilter === 'ALL' || classAnalyticsData.classId === 'ALL';
+                                if (isOverall) {
+                                  triggerToast('Untuk mengunduh Laporan PDF Kelas, silakan pilih salah satu kelas spesifik pada filter kelas.');
+                                  return;
+                                }
                                 const currentCls = classes.find(c => c.id === classAnalyticsData.classId);
                                 const currentTo = tryouts.find(t => t.id === selectedTryoutId) || tryouts[0];
                                 if (currentCls && currentTo) {
@@ -4646,18 +4779,53 @@ export const GuruAppPage: React.FC<GuruAppPageProps> = ({ currentUser: initialUs
                             </button>
                             <button
                               onClick={() => {
-                                const currentCls = classes.find(c => c.id === classAnalyticsData.classId);
                                 const currentTo = tryouts.find(t => t.id === selectedTryoutId) || tryouts[0];
-                                if (currentCls && currentTo) {
-                                  const classScores = dbService.getScoresByTryout(currentTo.id);
-                                  ExportService.exportClassAnalysisExcel(currentCls, currentTo, classScores, students);
-                                  triggerToast(`Laporan Rekap Nilai ${currentCls.name} berhasil diunduh!`);
+                                if (!currentTo || !classAnalyticsData || classAnalyticsData.studentRankings.length === 0) {
+                                  triggerToast('Tidak ada data nilai siswa untuk diunduh.');
+                                  return;
                                 }
+
+                                const isOverall = analyticsClassFilter === 'ALL' || classAnalyticsData.classId === 'ALL';
+                                const activeCls = classes.find(c => c.id === classAnalyticsData.classId);
+                                const scopeLabel = isOverall ? 'Semua Kelas (Keseluruhan)' : (activeCls?.name ? `Kelas ${activeCls.name}` : classAnalyticsData.className);
+                                const subjObj = subjects.find(s => s.id === currentTo.subjectId) || activeSubject;
+                                const kkm = subjObj?.passingGrade || 75;
+
+                                const exportItems: TeacherStudentScoreExportItem[] = classAnalyticsData.studentRankings.map((st, idx) => {
+                                  const stdObj = students.find(s => s.id === st.studentId);
+                                  const clsName = activeCls?.name || classes.find(c => c.id === stdObj?.classId)?.name || '-';
+                                  return {
+                                    rank: isOverall ? st.rank : (idx + 1),
+                                    nisn: st.nisn || stdObj?.nisn || '',
+                                    nis: stdObj?.nis || '',
+                                    name: st.name,
+                                    className: clsName,
+                                    score: st.score,
+                                    passingGrade: kkm,
+                                    isPassed: st.score >= kkm,
+                                    scoreStatus: st.score >= kkm ? 'TUNTAS KKTP' : 'REMEDIAL',
+                                  };
+                                });
+
+                                const fileName = ExportService.exportTeacherStudentScoresExcel({
+                                  packageTitle: currentTo.title,
+                                  packageCode: currentTo.code,
+                                  subjectName: subjObj?.name || 'Mata Pelajaran',
+                                  passingGrade: kkm,
+                                  classFilterLabel: scopeLabel,
+                                  isOverall,
+                                  students: exportItems,
+                                  schoolProfile: dbService.getSchoolProfile(),
+                                  teacherName: currentUser?.name,
+                                });
+
+                                triggerToast(`Laporan Rekap Nilai Excel ('${fileName}') berhasil diunduh!`);
                               }}
-                              className="bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold px-2.5 py-1 rounded-lg flex items-center space-x-1 cursor-pointer transition-colors"
+                              className="bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold px-2.5 py-1 rounded-lg flex items-center space-x-1 cursor-pointer transition-colors shadow-2xs"
+                              title="Unduh Rekap Nilai Siswa ke Excel (.xlsx) rapi & siap edit"
                             >
                               <Download className="w-3.5 h-3.5" />
-                              <span>Unduh Excel</span>
+                              <span>Unduh Excel (.xlsx)</span>
                             </button>
                           </div>
                         </div>
@@ -5263,13 +5431,15 @@ export const GuruAppPage: React.FC<GuruAppPageProps> = ({ currentUser: initialUs
                               const activeTo = tryouts.find(t => t.id === activePsychometricsTryoutId) || tryouts[0];
                               const activeSub = subjects.find(s => s.id === selectedSubjectId);
                               const activeCls = classes.find(c => c.id === psychometricsClassFilter);
-                              const classSuffix = activeCls ? `_${activeCls.name.replace(/\s+/g, '_')}` : '_Semua_Kelas';
-                              ExportService.exportItemAnalysisExcel(
-                                activeTo ? `${activeTo.code}_${activeTo.title}${classSuffix}` : 'Try_Out',
-                                activeSub ? activeSub.name : 'Mapel',
-                                questionAnalysisList
+                              const classScope = activeCls ? `Kelas ${activeCls.name}` : 'Semua Kelas (Keseluruhan)';
+                              const fileName = ExportService.exportItemAnalysisExcel(
+                                activeTo ? `${activeTo.code} - ${activeTo.title}` : 'Try Out',
+                                activeSub ? activeSub.name : 'Mata Pelajaran',
+                                questionAnalysisList,
+                                classScope,
+                                dbService.getSchoolProfile()
                               );
-                              triggerToast('Laporan Analisis Butir Soal Excel berhasil diunduh!');
+                              triggerToast(`Laporan Analisis Butir Soal Excel ('${fileName}') berhasil diunduh!`);
                             }}
                             className={`ml-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-3 py-1 rounded-lg flex items-center space-x-1 transition-colors ${
                               questionAnalysisList.length === 0 ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
@@ -10800,9 +10970,21 @@ export const GuruAppPage: React.FC<GuruAppPageProps> = ({ currentUser: initialUs
                     </div>
 
                     <div>
-                      <label className="block text-slate-700 dark:text-slate-300 font-bold mb-1">
-                        Link Google Form <span className="text-rose-400">*</span> <span className="font-normal text-slate-400">(soal siswa)</span>
-                      </label>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="text-slate-700 dark:text-slate-300 font-bold">
+                          Link Google Form <span className="font-normal text-slate-400">(soal siswa)</span>
+                        </label>
+                        {newToGFormUrl && (
+                          <button
+                            type="button"
+                            onClick={() => setNewToGFormUrl('')}
+                            className="text-[11px] text-rose-600 dark:text-rose-400 hover:underline flex items-center gap-1 font-bold cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            <span>Kosongkan Link</span>
+                          </button>
+                        )}
+                      </div>
                       <input
                         type="url"
                         value={newToGFormUrl}
@@ -10811,13 +10993,25 @@ export const GuruAppPage: React.FC<GuruAppPageProps> = ({ currentUser: initialUs
                         className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl p-2.5 text-slate-900 dark:text-white font-mono text-xs focus:outline-none focus:ring-2 focus:ring-teal-500 transition"
                       />
                       <p className="text-[10px] text-slate-400 mt-1">
-                        Jika link form salah atau ada ralat link formulir baru, Anda dapat memperbarui URL di sini kapan saja.
+                        Jika link form salah atau ada ralat link formulir baru, Anda dapat memperbarui atau mengosongkan URL di sini kapan saja.
                       </p>
                     </div>
                     <div>
-                      <label className="block text-slate-700 dark:text-slate-300 font-bold mb-1">
-                        Link Google Sheet <span className="text-rose-400">*</span> <span className="font-normal text-slate-400">(respons otomatis)</span>
-                      </label>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="text-slate-700 dark:text-slate-300 font-bold">
+                          Link Google Sheet <span className="font-normal text-slate-400">(respons otomatis)</span>
+                        </label>
+                        {newToGSheetUrl && (
+                          <button
+                            type="button"
+                            onClick={() => setNewToGSheetUrl('')}
+                            className="text-[11px] text-rose-600 dark:text-rose-400 hover:underline flex items-center gap-1 font-bold cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            <span>Kosongkan Link</span>
+                          </button>
+                        )}
+                      </div>
                       <input
                         type="url"
                         value={newToGSheetUrl}
