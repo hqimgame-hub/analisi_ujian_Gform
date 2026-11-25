@@ -122,6 +122,13 @@ export const GuruSumatifAssessmentsSection: React.FC<GuruSumatifAssessmentsSecti
     linkType: 'SHEET' | 'FORM' | 'ALL';
   } | null>(null);
 
+  // State untuk Modal Bantuan Diagnosa Kegagalan Tarik Data Google Sheet
+  const [syncErrorModal, setSyncErrorModal] = useState<{
+    subjectName: string;
+    errorMsg: string;
+    sheetUrl: string;
+  } | null>(null);
+
   const confirmDeleteLink = () => {
     if (!deleteLinkModalData) return;
     const { pkg, subjectId, subjectName, linkType } = deleteLinkModalData;
@@ -316,11 +323,12 @@ export const GuruSumatifAssessmentsSection: React.FC<GuruSumatifAssessmentsSecti
 
       const targetSubjId = editingItem.subjectId;
       const targetSubjName = editingItem.subjectName;
+      const freshPkg = dbService.getExamPackageById(editingItem.pkgId) || pkg;
       setEditingItem(null);
 
       if (cleanSheet && onSyncSubjectSheet) {
         onShowToast(`Tautan disimpan. Memulai sinkronisasi respons Google Sheet untuk ${targetSubjName}...`);
-        handleTriggerSync(pkg, targetSubjId, targetSubjName);
+        handleTriggerSync(freshPkg, targetSubjId, targetSubjName);
       } else {
         onShowToast(`Tautan untuk ${targetSubjName} berhasil disimpan.`);
       }
@@ -330,15 +338,16 @@ export const GuruSumatifAssessmentsSection: React.FC<GuruSumatifAssessmentsSecti
   };
 
   const handleTriggerSync = async (pkg: ExamPackage, subjectId: string, subjectName: string, forceModal = false) => {
-    const key = `${pkg.id}-${subjectId}`;
+    const freshPkg = dbService.getExamPackageById(pkg.id) || pkg;
+    const key = `${freshPkg.id}-${subjectId}`;
     setSyncingKey(key);
     try {
       if (onSyncSubjectSheet) {
-        await onSyncSubjectSheet(pkg, subjectId, forceModal);
+        await onSyncSubjectSheet(freshPkg, subjectId, forceModal);
       } else {
         // Fallback: cari tryout terkait dan lakukan sinkronisasi
         const allTryouts = dbService.getTryouts();
-        const to = allTryouts.find(t => t.packageId === pkg.id && t.subjectId === subjectId);
+        const to = allTryouts.find(t => t.packageId === freshPkg.id && t.subjectId === subjectId);
         if (to && to.googleSheetUrl) {
           onShowToast(`Sinkronisasi respons siswa untuk mapel ${subjectName} sedang berjalan...`);
         } else {
@@ -346,6 +355,16 @@ export const GuruSumatifAssessmentsSection: React.FC<GuruSumatifAssessmentsSecti
         }
       }
     } catch (err: any) {
+      const allTo = dbService.getTryouts();
+      const matchTo = allTo.find(t => t.packageId === freshPkg.id && t.subjectId === subjectId);
+      const pkgSubItem = (freshPkg.subjects || []).find(s => s.subjectId === subjectId);
+      const currentSheetUrl = pkgSubItem?.googleSheetUrl || matchTo?.googleSheetUrl || '';
+
+      setSyncErrorModal({
+        subjectName,
+        errorMsg: err.message || 'Gagal menarik data dari Google Spreadsheet.',
+        sheetUrl: currentSheetUrl,
+      });
       onShowToast(`Sinkronisasi gagal: ${err.message}`);
     } finally {
       setSyncingKey(null);
@@ -1178,8 +1197,13 @@ export const GuruSumatifAssessmentsSection: React.FC<GuruSumatifAssessmentsSecti
                 />
               </div>
 
-              <div className="p-3 bg-emerald-50 dark:bg-emerald-950/30 rounded-xl border border-emerald-200 dark:border-emerald-900 text-[11px] text-emerald-800 dark:text-emerald-300 leading-relaxed">
-                <strong>Catatan Ujian Resmi:</strong> Seluruh asesmen SAS &amp; SAT dikelola murni berbasis respons Google Form &amp; Sheet. Jika ada kesalahan link, Anda dapat mengosongkan link atau menghapusnya kapan saja.
+              <div className="p-3 bg-emerald-50 dark:bg-emerald-950/30 rounded-xl border border-emerald-200 dark:border-emerald-900 text-[11px] text-emerald-800 dark:text-emerald-300 leading-relaxed space-y-1.5">
+                <div>
+                  <strong>Catatan Ujian Resmi:</strong> Seluruh asesmen SAS &amp; SAT dikelola murni berbasis respons Google Form &amp; Sheet. Jika ada kesalahan link, Anda dapat mengosongkan link atau menghapusnya kapan saja.
+                </div>
+                <div className="p-2 bg-amber-50 dark:bg-amber-950/50 rounded-lg border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200 font-medium">
+                  ⚠️ <strong>PENTING (Mencegah Error &apos;Failed to fetch&apos;):</strong> Pastikan hak akses Google Spreadsheet disetel ke <em>&quot;Siapa saja yang memiliki link dapat melihat&quot; (Viewer)</em>. Jika dibiarkan <em>&quot;Dibatasi&quot; (Restricted)</em>, sistem browser akan memblokir penarikan respon siswa.
+                </div>
               </div>
 
               <div className="flex items-center justify-between gap-2 pt-3 border-t border-slate-200 dark:border-slate-800">
@@ -1249,6 +1273,59 @@ export const GuruSumatifAssessmentsSection: React.FC<GuruSumatifAssessmentsSecti
         onConfirm={confirmDeleteLink}
         onCancel={() => setDeleteLinkModalData(null)}
       />
+
+      {/* ── MODAL PANDUAN PENYELESAIAN ERROR TARIK DATA GOOGLE SHEET ── */}
+      {syncErrorModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-6 max-w-lg w-full shadow-2xl space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-2xl bg-rose-100 dark:bg-rose-950/60 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
+                <AlertCircle className="w-5 h-5" />
+              </div>
+              <div className="flex-1">
+                <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
+                  Gagal Menarik Respons Google Spreadsheet
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  Mata Pelajaran: <strong>{syncErrorModal.subjectName}</strong>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSyncErrorModal(null)}
+                className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 p-1 rounded-lg"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-3.5 bg-rose-50 dark:bg-rose-950/30 rounded-2xl border border-rose-200 dark:border-rose-900 text-xs text-rose-800 dark:text-rose-300 whitespace-pre-line leading-relaxed max-h-64 overflow-y-auto">
+              {syncErrorModal.errorMsg}
+            </div>
+
+            <div className="flex flex-col sm:flex-row items-center justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+              {syncErrorModal.sheetUrl && (
+                <a
+                  href={syncErrorModal.sheetUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="w-full sm:w-auto px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors shadow-sm"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  <span>Buka Sheet &amp; Ubah Akses Share</span>
+                </a>
+              )}
+              <button
+                type="button"
+                onClick={() => setSyncErrorModal(null)}
+                className="w-full sm:w-auto px-4 py-2 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300 rounded-xl text-xs font-semibold cursor-pointer transition-colors"
+              >
+                Tutup
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

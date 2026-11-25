@@ -23,12 +23,60 @@ export interface ImportValidationResult {
 
 export class GoogleIntegrationService {
   /**
-   * Extract Google Spreadsheet ID from various URL formats
+   * Cek apakah URL merupakan lembar kerja yang dipublikasikan ke web (Published to Web)
+   */
+  public static isPublishedUrl(sheetUrl: string): boolean {
+    if (!sheetUrl) return false;
+    return (
+      sheetUrl.includes('/spreadsheets/d/e/') ||
+      sheetUrl.includes('/pub?output=csv') ||
+      sheetUrl.includes('/pub?output=tsv') ||
+      sheetUrl.includes('/pubhtml')
+    );
+  }
+
+  /**
+   * Extract Google Spreadsheet ID from various URL formats:
+   * 1. Published to Web: https://docs.google.com/spreadsheets/d/e/2PACX-1vR.../pubhtml
+   * 2. Standard: https://docs.google.com/spreadsheets/d/1BxiMVs.../edit
+   * 3. Multi-account: https://docs.google.com/spreadsheets/u/1/d/1BxiMVs.../edit
+   * 4. Google Drive view/open: https://drive.google.com/file/d/1BxiMVs.../view or ?id=1BxiMVs...
+   * 5. Raw Sheet ID string (length >= 25 alphanumeric)
    */
   public static extractSheetId(sheetUrl: string): string | null {
     if (!sheetUrl) return null;
-    const match = sheetUrl.match(/\/spreadsheets\/d\/([a-zA-Z0-9_-]+)/);
-    return match ? match[1] : null;
+    const trimmed = sheetUrl.trim();
+
+    // 1. Published to Web Sheet (/spreadsheets/d/e/2PACX-...)
+    const publishedMatch = trimmed.match(/\/spreadsheets\/d\/e\/([a-zA-Z0-9_-]+)/);
+    if (publishedMatch && publishedMatch[1]) {
+      return publishedMatch[1];
+    }
+
+    // 2. Standard Google Sheets URL (/spreadsheets/d/{ID} atau /spreadsheets/u/0/d/{ID})
+    const standardMatch = trimmed.match(/\/spreadsheets\/(?:u\/[0-9]+\/)?d\/([a-zA-Z0-9_-]+)/);
+    if (standardMatch && standardMatch[1] && standardMatch[1] !== 'e') {
+      return standardMatch[1];
+    }
+
+    // 3. Google Drive file/open format
+    const driveMatch = trimmed.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
+    if (driveMatch && driveMatch[1]) {
+      return driveMatch[1];
+    }
+
+    // 4. Query param format (?id=... atau &id=...)
+    const paramMatch = trimmed.match(/[?&]id=([a-zA-Z0-9_-]+)/);
+    if (paramMatch && paramMatch[1]) {
+      return paramMatch[1];
+    }
+
+    // 5. Raw ID jika pengguna langsung menempelkan kode Sheet ID
+    if (/^[a-zA-Z0-9_-]{25,60}$/.test(trimmed)) {
+      return trimmed;
+    }
+
+    return null;
   }
 
   /**
@@ -44,29 +92,135 @@ export class GoogleIntegrationService {
    * Build Google Visualization API export CSV URL (works for any sheet with public view access)
    */
   public static buildCsvExportUrl(sheetId: string, gid?: string | null): string {
+    if (sheetId.startsWith('2PACX-')) {
+      const base = `https://docs.google.com/spreadsheets/d/e/${sheetId}/pub?output=csv`;
+      return gid ? `${base}&gid=${gid}` : base;
+    }
     const base = `https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:csv`;
     return gid ? `${base}&gid=${gid}` : base;
   }
 
   /**
-   * Fetch raw CSV content from a public Google Sheet
+   * Fetch raw CSV content from a Google Sheet with multi-endpoint failover & friendly diagnosis
    */
   public static async fetchSheetCsv(sheetUrl: string): Promise<string> {
-    const sheetId = this.extractSheetId(sheetUrl);
+    if (!sheetUrl || !sheetUrl.trim()) {
+      throw new Error('Tautan Google Sheet tidak boleh kosong.');
+    }
+    const trimmed = sheetUrl.trim();
+    const sheetId = this.extractSheetId(trimmed);
     if (!sheetId) {
-      throw new Error('URL Google Sheet tidak valid. Pastikan format tautan Google Spreadsheet benar.');
+      throw new Error(
+        'Format URL Google Sheet tidak valid. Pastikan format tautan Google Spreadsheet benar (contoh: https://docs.google.com/spreadsheets/d/.../edit).'
+      );
     }
-    const gid = this.extractGid(sheetUrl);
-    const csvUrl = this.buildCsvExportUrl(sheetId, gid);
-    const response = await fetch(csvUrl);
-    if (!response.ok) {
-      throw new Error(`Gagal mengunduh data Sheet (${response.status} ${response.statusText}). Pastikan hak akses Sheet adalah "Siapa saja yang memiliki link dapat melihat (Viewer)".`);
+    const gid = this.extractGid(trimmed);
+    const isPublished = this.isPublishedUrl(trimmed);
+
+    // Kumpulkan daftar endpoint kandidat untuk diuji secara bertahap (failover multi-endpoint)
+    const candidateUrls: string[] = [];
+
+    // Jika guru langsung menempel URL direct CSV export:
+    if (trimmed.includes('output=csv') || trimmed.includes('format=csv') || trimmed.endsWith('.csv')) {
+      candidateUrls.push(trimmed);
     }
-    const text = await response.text();
-    if (!text || text.trim().length === 0) {
-      throw new Error('Lembar kerja Google Sheet kosong atau tidak memiliki baris data.');
+
+    if (isPublished || sheetId.startsWith('2PACX-')) {
+      candidateUrls.push(
+        `https://docs.google.com/spreadsheets/d/e/${sheetId}/pub?output=csv${gid ? `&gid=${gid}` : ''}`,
+        `https://docs.google.com/spreadsheets/d/e/${sheetId}/pub?output=tsv${gid ? `&gid=${gid}` : ''}`
+      );
+    } else {
+      // Endpoint 1: Google Visualization API (standar, mendukung CORS Origin browser)
+      candidateUrls.push(`https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:csv${gid ? `&gid=${gid}` : ''}`);
+      // Endpoint 2: Direct Export endpoint Google Docs
+      candidateUrls.push(`https://docs.google.com/spreadsheets/d/${sheetId}/export?format=csv&id=${sheetId}${gid ? `&gid=${gid}` : ''}`);
+      // Endpoint 3: Web Publish fallback
+      candidateUrls.push(`https://docs.google.com/spreadsheets/d/${sheetId}/pub?output=csv${gid ? `&gid=${gid}` : ''}`);
     }
-    return text;
+
+    let lastError: Error | null = null;
+    let rawText = '';
+
+    for (const targetUrl of candidateUrls) {
+      try {
+        const response = await fetch(targetUrl, {
+          method: 'GET',
+          credentials: 'omit', // Hindari mengirim credential Google account yang dapat memicu interactive login redirect
+          headers: {
+            Accept: 'text/csv, text/plain, */*',
+          },
+        });
+
+        if (!response.ok) {
+          if (response.status === 404) {
+            lastError = new Error('Lembar kerja Google Sheet tidak ditemukan (HTTP 404). Pastikan Sheet belum dihapus.');
+            continue;
+          }
+          if (response.status === 401 || response.status === 403) {
+            lastError = new Error(
+              `Akses ditolak (HTTP ${response.status}). Hak akses spreadsheet masih "Dibatasi" (Restricted).`
+            );
+            continue;
+          }
+          lastError = new Error(`Gagal mengunduh Sheet (${response.status} ${response.statusText}).`);
+          continue;
+        }
+
+        const text = await response.text();
+        if (!text || text.trim().length === 0) {
+          lastError = new Error('Lembar kerja Google Sheet kosong atau tidak memiliki baris data.');
+          continue;
+        }
+
+        // Deteksi jika Google mengembalikan HTML halaman login / error alih-alih data CSV
+        const lower = text.toLowerCase();
+        if (
+          lower.startsWith('<!doctype html') ||
+          lower.startsWith('<html') ||
+          (lower.includes('<body') &&
+            (lower.includes('accounts.google.com') || lower.includes('sign in') || lower.includes('google drive')))
+        ) {
+          lastError = new Error(
+            'Google Sheet masih berstatus "Dibatasi" (Restricted). Harap buka Google Sheet -> Klik "Bagikan" -> Ubah "Akses umum" menjadi "Siapa saja yang memiliki link" (Viewer).'
+          );
+          continue;
+        }
+
+        // Berhasil mendapatkan CSV!
+        rawText = text;
+        break;
+      } catch (err: any) {
+        const errMsg = err?.message || String(err);
+        const isFetchOrCors =
+          err?.name === 'TypeError' ||
+          errMsg.toLowerCase().includes('failed to fetch') ||
+          errMsg.toLowerCase().includes('networkerror') ||
+          errMsg.toLowerCase().includes('load failed') ||
+          errMsg.toLowerCase().includes('cors');
+
+        if (isFetchOrCors) {
+          lastError = new Error(
+            'Gagal menarik respons dari Google Spreadsheet (Akses Ditolak / Failed to fetch).\n\n' +
+            'Penyebab & Solusi:\n' +
+            '1. Hak Akses Belum Dibuka: Google Spreadsheet masih berstatus "Dibatasi" (Restricted).\n' +
+            '   👉 Buka Google Spreadsheet -> Klik tombol "Bagikan" (Share) di kanan atas -> Ubah "Akses umum" menjadi "Siapa saja yang memiliki link" dengan peran "Pelihat" (Viewer).\n' +
+            '2. Tautan Spreadsheet Respons:\n' +
+            '   Pastikan tautan yang ditempel adalah URL Google Spreadsheet hasil respons formulir, bukan formulir Google Form soal.\n' +
+            '3. Koneksi Internet / Jaringan:\n' +
+            '   Jika jaringan sekolah membatasi akses Google Docs API, pastikan koneksi lancar dan coba kembali.'
+          );
+        } else {
+          lastError = err;
+        }
+      }
+    }
+
+    if (!rawText) {
+      throw lastError || new Error('Gagal mengambil data dari Google Spreadsheet. Periksa hak akses dan format tautan.');
+    }
+
+    return rawText;
   }
 
   /**

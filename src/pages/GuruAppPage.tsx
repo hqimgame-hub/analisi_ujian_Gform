@@ -1122,17 +1122,19 @@ export const GuruAppPage: React.FC<GuruAppPageProps> = ({ currentUser: initialUs
         setColumnSelectorChecked(smartPreselect);
       }
     } catch (err: any) {
+      const errorMsg = err.message || 'Gagal mengambil data Sheet.';
       setSheetSyncStatus(prev => ({
         ...prev,
         [tryout.id]: {
           lastSyncAt: prev[tryout.id]?.lastSyncAt ?? null,
           status: 'error',
           newCount: 0,
-          errorMsg: err.message || 'Gagal mengambil data Sheet.',
+          errorMsg,
         },
       }));
       if (isManual) {
-        triggerError(err.message || 'Gagal mengambil data Google Sheet.');
+        triggerError(errorMsg);
+        throw err;
       }
     }
   };
@@ -1165,19 +1167,25 @@ export const GuruAppPage: React.FC<GuruAppPageProps> = ({ currentUser: initialUs
   }, []); // Run on mount only! Mencegah infinite re-polling saat tryouts berubah
 
   const handleSyncSumatifSheet = async (pkg: ExamPackage, subjectId: string, forceModal = false) => {
+    // Ambil instance ExamPackage paling mutakhir dari dbService untuk mencegah stale closure React
+    const freshPkg = dbService.getExamPackageById(pkg.id) || pkg;
     const allTo = dbService.getTryouts();
-    const pkgCode = (pkg.code || '').toLowerCase().trim();
-    let matchTo = allTo.find(t => t.packageId === pkg.id && t.subjectId === subjectId);
+    const pkgCode = (freshPkg.code || '').toLowerCase().trim();
+    let matchTo = allTo.find(t => t.packageId === freshPkg.id && t.subjectId === subjectId);
     if (!matchTo) {
-      matchTo = allTo.find(t => (t.packageId === pkg.id || (pkgCode && t.code.toLowerCase().startsWith(pkgCode))) && t.subjectId === subjectId);
+      matchTo = allTo.find(t => (t.packageId === freshPkg.id || (pkgCode && t.code.toLowerCase().startsWith(pkgCode))) && t.subjectId === subjectId);
     }
-    const subItem = pkg.subjects?.find((s: ExamPackageSubject) => s.subjectId === subjectId);
+    const subItem = freshPkg.subjects?.find((s: ExamPackageSubject) => s.subjectId === subjectId);
+
+    // Ambil URL Sheet & Form paling mutakhir (prioritaskan subItem jika ada, atau matchTo)
+    const effectiveSheetUrl = subItem?.googleSheetUrl || matchTo?.googleSheetUrl;
+    const effectiveFormUrl = subItem?.googleFormUrl || matchTo?.googleFormUrl;
 
     if (matchTo) {
-      if (subItem?.googleSheetUrl && matchTo.googleSheetUrl !== subItem.googleSheetUrl) {
-        matchTo.googleSheetUrl = subItem.googleSheetUrl;
-        matchTo.googleFormUrl = subItem.googleFormUrl || matchTo.googleFormUrl;
-        matchTo.packageId = pkg.id;
+      if (effectiveSheetUrl && matchTo.googleSheetUrl !== effectiveSheetUrl) {
+        matchTo.googleSheetUrl = effectiveSheetUrl;
+        matchTo.googleFormUrl = effectiveFormUrl || matchTo.googleFormUrl;
+        matchTo.packageId = freshPkg.id;
         dbService.saveTryout(matchTo);
       }
       if (matchTo.googleSheetUrl) {
@@ -1189,23 +1197,23 @@ export const GuruAppPage: React.FC<GuruAppPageProps> = ({ currentUser: initialUs
       }
     }
 
-    if (subItem?.googleSheetUrl) {
-      const targetClassIds = pkg.targetClassIds || [];
+    if (effectiveSheetUrl) {
+      const targetClassIds = freshPkg.targetClassIds || [];
       const fullSub = subjects.find(s => s.id === subjectId);
       const newTo: Tryout = {
-        id: `to-sum-${pkg.id}-${subjectId}`,
-        code: `${pkg.code}-${subjectId.slice(-4).toUpperCase()}`,
-        title: `${pkg.title} - ${fullSub?.name || 'Mapel'}`,
-        academicYearId: pkg.academicYearId,
-        packageId: pkg.id,
-        assessmentType: pkg.assessmentType,
+        id: `to-sum-${freshPkg.id}-${subjectId}`,
+        code: `${freshPkg.code}-${subjectId.slice(-4).toUpperCase()}`,
+        title: `${freshPkg.title} - ${fullSub?.name || 'Mapel'}`,
+        academicYearId: freshPkg.academicYearId,
+        packageId: freshPkg.id,
+        assessmentType: freshPkg.assessmentType,
         subjectId: subjectId,
         targetClassIds: targetClassIds.length > 0 ? targetClassIds : undefined,
-        startDate: pkg.startDate,
-        endDate: pkg.endDate,
+        startDate: freshPkg.startDate,
+        endDate: freshPkg.endDate,
         status: 'ACTIVE',
-        googleSheetUrl: subItem.googleSheetUrl,
-        googleFormUrl: subItem.googleFormUrl || undefined,
+        googleSheetUrl: effectiveSheetUrl,
+        googleFormUrl: effectiveFormUrl || undefined,
         scoringConfig: {
           scoringType: 'EQUAL_WEIGHT',
           scoreSource: 'GOOGLE_FORM',
