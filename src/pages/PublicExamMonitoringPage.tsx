@@ -1,13 +1,14 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import {
   GraduationCap, RefreshCw, Search, Filter, CheckCircle2,
   Clock, AlertCircle, ArrowUpDown, ChevronDown, Lock,
   Sparkles, Users, Award, BookOpen, ArrowLeft, EyeOff,
   Check, School, ShieldAlert, BarChart3, Calendar, X,
-  LayoutGrid, Table
+  LayoutGrid, Table, FileSpreadsheet, AlertTriangle, Wifi
 } from 'lucide-react';
 import { dbService } from '../services/database';
-import { LiveMonitoringPayload, StudentMonitoringItem } from '../types/database';
+import { GoogleIntegrationService } from '../services/googleIntegration';
+import { LiveMonitoringPayload, StudentMonitoringItem, MonitoringSubjectItem } from '../types/database';
 
 interface PublicExamMonitoringPageProps {
   onNavigate?: (path: string) => void;
@@ -15,6 +16,21 @@ interface PublicExamMonitoringPageProps {
 
 type StatusFilterType = 'ALL' | 'SUBMITTED' | 'UNSUBMITTED';
 type SortByType = 'NAME_ASC' | 'CLASS_ASC' | 'SCORE_DESC' | 'SCORE_ASC' | 'TIME_DESC';
+
+interface LiveSheetSubjectState {
+  urlKey: string;
+  fetchedAt: string;
+  allSheetsOk: boolean;
+  hasAnySheetOk: boolean;
+  firstError?: string;
+  matchedByStudentId: Record<string, { score?: number; submittedAt?: string }>;
+  totalSheetStudentRows: number;
+  matchedUniqueStudents: number;
+  unmatchedRowsCount: number;
+  unmatchedSamples: string[];
+  duplicateRowsCount: number;
+  answerKeyRowCount: number;
+}
 
 export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> = ({ onNavigate }) => {
   const [schoolProfile, setSchoolProfile] = useState(() => dbService.getSchoolProfile());
@@ -36,6 +52,15 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
     return fallbackId;
   });
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [isFetchingLiveSheet, setIsFetchingLiveSheet] = useState(false);
+  const [lastCloudSyncAt, setLastCloudSyncAt] = useState<string>('');
+  const [liveSheetBySubject, setLiveSheetBySubject] = useState<Record<string, LiveSheetSubjectState>>({});
+  const selectedSubjectIdRef = useRef<string>(selectedSubjectId);
+  const syncInFlightRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    selectedSubjectIdRef.current = selectedSubjectId;
+  }, [selectedSubjectId]);
 
   // View Mode: TABLE (Desktop/Standard) or CARDS (Responsive Mobile)
   const [viewMode, setViewMode] = useState<'TABLE' | 'CARDS'>(() => {
@@ -61,38 +86,152 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
   const [statusFilter, setStatusFilter] = useState<StatusFilterType>('ALL');
   const [sortBy, setSortBy] = useState<SortByType>('CLASS_ASC');
 
-  // Auto-refresh timer (interval 30 detik agar hemat kuota tapi tetap real-time)
+  const getSubjectSheetUrls = (sub?: MonitoringSubjectItem): string[] => {
+    if (!sub) return [];
+    if (Array.isArray(sub.googleSheetUrls) && sub.googleSheetUrls.length > 0) {
+      return sub.googleSheetUrls.map(u => (u || '').trim()).filter(Boolean);
+    }
+    return sub.googleSheetUrl?.trim() ? [sub.googleSheetUrl.trim()] : [];
+  };
+
+  // Tarik snapshot langsung dari Google Spreadsheet untuk sebuah mata pelajaran (read-only live monitor)
+  const fetchLiveSheetForSubject = useCallback(async (sub: MonitoringSubjectItem | undefined): Promise<void> => {
+    if (!sub) return;
+    const urls = getSubjectSheetUrls(sub);
+    if (urls.length === 0) {
+      setLiveSheetBySubject(prev => {
+        if (!prev[sub.id]) return prev;
+        const next = { ...prev };
+        delete next[sub.id];
+        return next;
+      });
+      return;
+    }
+
+    const urlKey = [...urls].sort().join('|');
+    const dbStudents = dbService.getStudents();
+    const dbClasses = dbService.getClasses();
+    const res = await GoogleIntegrationService.fetchLiveSheetMonitoringSnapshot(urls, dbStudents, dbClasses);
+
+    const matchedRecord: Record<string, { score?: number; submittedAt?: string }> = {};
+    res.matchedByStudentId.forEach((val, key) => {
+      matchedRecord[key] = val;
+    });
+
+    const allSheetsOk = res.sheetStatuses.length > 0 && res.sheetStatuses.every(s => s.ok);
+    const hasAnySheetOk = res.sheetStatuses.some(s => s.ok);
+    const firstFailed = res.sheetStatuses.find(s => !s.ok);
+
+    setLiveSheetBySubject(prev => ({
+      ...prev,
+      [sub.id]: {
+        urlKey,
+        fetchedAt: new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+        allSheetsOk,
+        hasAnySheetOk,
+        firstError: firstFailed?.error,
+        matchedByStudentId: matchedRecord,
+        totalSheetStudentRows: res.totalSheetStudentRows,
+        matchedUniqueStudents: res.matchedUniqueStudents,
+        unmatchedRowsCount: res.unmatchedRowsCount,
+        unmatchedSamples: res.unmatchedSamples,
+        duplicateRowsCount: res.duplicateRowsCount,
+        answerKeyRowCount: res.answerKeyRowCount,
+      },
+    }));
+  }, []);
+
+  // Sinkronkan Cloud (Supabase) + Google Spreadsheet secara nyata
+  const performRealTimeSync = useCallback(async (targetSubjectId?: string, includeOtherSubjects = false) => {
+    if (syncInFlightRef.current) return;
+    syncInFlightRef.current = true;
+    const activeSubId = targetSubjectId ?? selectedSubjectIdRef.current;
+
+    try {
+      await dbService.pullFromCloud();
+      setLastCloudSyncAt(
+        new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+      );
+    } catch {
+      // Tetap lanjutkan baca sheet langsung meskipun cloud gagal/offline
+    }
+
+    setSchoolProfile(dbService.getSchoolProfile());
+    const freshPayload = dbService.getLiveMonitoringData(activeSubId);
+    setPayload(freshPayload);
+
+    const activeSub = freshPayload.activeSubject || freshPayload.subjects.find(s => s.id === activeSubId);
+    if (activeSub && getSubjectSheetUrls(activeSub).length > 0) {
+      setIsFetchingLiveSheet(true);
+      try {
+        await fetchLiveSheetForSubject(activeSub);
+      } finally {
+        setIsFetchingLiveSheet(false);
+      }
+    }
+
+    if (includeOtherSubjects && freshPayload.subjects.length > 1) {
+      const otherSubs = freshPayload.subjects.filter(
+        s => s.id !== activeSub?.id && getSubjectSheetUrls(s).length > 0
+      );
+      // Batasi batch agar tidak membebani koneksi browser
+      for (let i = 0; i < otherSubs.length; i += 3) {
+        const batch = otherSubs.slice(i, i + 3);
+        await Promise.all(batch.map(s => fetchLiveSheetForSubject(s).catch(() => {})));
+      }
+    }
+
+    syncInFlightRef.current = false;
+  }, [fetchLiveSheetForSubject]);
+
+  // Auto-refresh nyata (Cloud + Live Sheet) setiap 30 detik & reaktif terhadap event DB lokal/Realtime
   useEffect(() => {
-    const handleSync = () => {
+    const handleLocalUpdate = () => {
       setSchoolProfile(dbService.getSchoolProfile());
-      setPayload(dbService.getLiveMonitoringData(selectedSubjectId));
+      setPayload(dbService.getLiveMonitoringData(selectedSubjectIdRef.current));
     };
 
-    const unsubscribe = dbService.subscribe(handleSync);
-    const intervalId = setInterval(handleSync, 30000);
+    const unsubscribe = dbService.subscribe(handleLocalUpdate);
+
+    // Sinkronisasi awal penuh saat halaman dibuka (tarik cloud + semua sheet aktif)
+    performRealTimeSync(selectedSubjectId, true);
+
+    const intervalId = setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        performRealTimeSync(selectedSubjectIdRef.current, false);
+      }
+    }, 30000);
 
     return () => {
       unsubscribe();
       clearInterval(intervalId);
     };
-  }, [selectedSubjectId]);
+  }, [performRealTimeSync]);
 
-  // Handle Manual Refresh
-  const handleManualRefresh = () => {
+  // Handle Manual Refresh: tarik ulang Cloud & seluruh Spreadsheet aktif
+  const handleManualRefresh = async () => {
     setIsRefreshing(true);
-    setPayload(dbService.getLiveMonitoringData(selectedSubjectId));
-    setTimeout(() => {
+    try {
+      await performRealTimeSync(selectedSubjectId, true);
+    } finally {
       setIsRefreshing(false);
-    }, 400);
+    }
   };
 
-  // Change Subject Tab & persist to sessionStorage so refresh won't jump
+  // Change Subject Tab & langsung tarik live sheet terbaru untuk mapel tersebut
   const handleSelectSubject = (subjectId: string) => {
     setSelectedSubjectId(subjectId);
+    selectedSubjectIdRef.current = subjectId;
     if (typeof window !== 'undefined') {
       sessionStorage.setItem('live_monitoring_selected_subject_id', subjectId);
     }
-    setPayload(dbService.getLiveMonitoringData(subjectId));
+    const nextPayload = dbService.getLiveMonitoringData(subjectId);
+    setPayload(nextPayload);
+    const targetSub = nextPayload.subjects.find(s => s.id === subjectId);
+    if (targetSub && getSubjectSheetUrls(targetSub).length > 0) {
+      setIsFetchingLiveSheet(true);
+      fetchLiveSheetForSubject(targetSub).finally(() => setIsFetchingLiveSheet(false));
+    }
   };
 
   // Reconcile selectedSubjectId when payload or activeSubject loads/changes
@@ -108,6 +247,64 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
       }
     }
   }, [payload.subjects, payload.activeSubject, selectedSubjectId]);
+
+  // Live Google Sheet overlay untuk mapel aktif
+  const activeSubjectObj = payload.activeSubject || payload.subjects.find(s => s.id === selectedSubjectId);
+  const activeSubjectUrls = getSubjectSheetUrls(activeSubjectObj);
+  const activeUrlKey = [...activeSubjectUrls].sort().join('|');
+  const activeLiveState = activeSubjectObj ? liveSheetBySubject[activeSubjectObj.id] : undefined;
+  const useActiveLive = Boolean(activeLiveState && activeLiveState.urlKey === activeUrlKey && activeLiveState.allSheetsOk);
+
+  const effectiveStudents = useMemo<StudentMonitoringItem[]>(() => {
+    const base = payload.students || [];
+    if (!useActiveLive || !activeLiveState) return base;
+    return base.map(st => {
+      const liveEntry = activeLiveState.matchedByStudentId[st.studentId];
+      if (liveEntry) {
+        return {
+          ...st,
+          isSubmitted: true,
+          submittedAt: liveEntry.submittedAt || st.submittedAt,
+          score: typeof liveEntry.score === 'number' ? liveEntry.score : st.score,
+        };
+      }
+      return {
+        ...st,
+        isSubmitted: false,
+        submittedAt: undefined,
+        score: undefined,
+      };
+    });
+  }, [payload.students, useActiveLive, activeLiveState]);
+
+  const effectiveSubjects = useMemo<MonitoringSubjectItem[]>(() => {
+    return (payload.subjects || []).map(sub => {
+      const urls = getSubjectSheetUrls(sub);
+      const uKey = [...urls].sort().join('|');
+      const live = liveSheetBySubject[sub.id];
+      if (live && live.urlKey === uKey && live.allSheetsOk) {
+        const count =
+          sub.id === activeSubjectObj?.id
+            ? effectiveStudents.filter(s => s.isSubmitted).length
+            : Math.min(sub.totalStudents, live.matchedUniqueStudents);
+        return { ...sub, submittedCount: count };
+      }
+      return sub;
+    });
+  }, [payload.subjects, liveSheetBySubject, activeSubjectObj?.id, effectiveStudents]);
+
+  const effectiveOverallSummary = useMemo(() => {
+    const totalStudents = effectiveStudents.length;
+    const submittedRows = effectiveStudents.filter(s => s.isSubmitted);
+    const submittedCount = submittedRows.length;
+    const unsubmittedCount = totalStudents - submittedCount;
+    const scoresArray = submittedRows
+      .map(s => s.score)
+      .filter((sc): sc is number => typeof sc === 'number' && !isNaN(sc));
+    const totalScoresSum = scoresArray.reduce((acc, curr) => acc + curr, 0);
+    const averageScore = scoresArray.length > 0 ? Math.round((totalScoresSum / scoresArray.length) * 10) / 10 : 0;
+    return { totalStudents, submittedCount, unsubmittedCount, averageScore };
+  }, [effectiveStudents]);
 
   // Scope Filtering by Grade & Class (Determines KPI Summary context)
   const selectedClassObj = useMemo(() => {
@@ -125,7 +322,7 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
 
   // Students in selected Class & Grade scope (before search & status filters)
   const scopedStudents = useMemo(() => {
-    let list = payload.students || [];
+    let list = effectiveStudents;
     if (selectedGrade !== 'ALL') {
       list = list.filter(s => s.gradeLevel === selectedGrade);
     }
@@ -133,7 +330,7 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
       list = list.filter(s => s.classId === selectedClassId);
     }
     return list;
-  }, [payload.students, selectedGrade, selectedClassId]);
+  }, [effectiveStudents, selectedGrade, selectedClassId]);
 
   // Scoped metrics summary (Dynamically changes with Grade/Class filter)
   const scopedSummary = useMemo(() => {
@@ -298,12 +495,12 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
               onClick={handleManualRefresh}
               disabled={isRefreshing || isInitialLoading}
               className="flex-1 sm:flex-none justify-center px-3.5 py-2 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold rounded-xl transition-all flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-              title="Perbarui data terbaru"
+              title="Tarik data terbaru dari Cloud & Google Spreadsheet"
             >
-              <RefreshCw className={`w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 ${isRefreshing || isInitialLoading ? 'animate-spin' : ''}`} />
-              <span>{isInitialLoading ? 'Menghubungkan...' : 'Segarkan'}</span>
+              <RefreshCw className={`w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 ${isRefreshing || isFetchingLiveSheet || isInitialLoading ? 'animate-spin' : ''}`} />
+              <span>{isInitialLoading ? 'Menghubungkan...' : (isRefreshing || isFetchingLiveSheet ? 'Menyegarkan...' : 'Segarkan')}</span>
               <span className="text-[10px] font-normal text-slate-400 dark:text-slate-500 hidden sm:inline">
-                ({isInitialLoading ? 'Sinkron Cloud' : payload.lastSyncedAt})
+                ({isInitialLoading ? 'Sinkron Cloud' : (useActiveLive && activeLiveState ? activeLiveState.fetchedAt : (lastCloudSyncAt || payload.lastSyncedAt))})
               </span>
             </button>
 
@@ -374,7 +571,7 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
                     {currentSummary.totalStudents} <span className="text-xs font-medium text-slate-400">siswa</span>
                   </p>
                   <p className="text-[10px] text-slate-400 dark:text-slate-500 mt-0.5">
-                    {isScoped ? `dari ${payload.summary.totalStudents} total sekolah` : `${payload.classes.length} Rombel aktif`}
+                    {isScoped ? `dari ${effectiveOverallSummary.totalStudents} total sekolah` : `${payload.classes.length} Rombel aktif`}
                   </p>
                 </>
               )}
@@ -409,7 +606,7 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
                     {currentSummary.submittedCount} <span className="text-xs font-medium text-slate-400">siswa</span>
                   </p>
                   <p className="text-[10px] text-slate-400 dark:text-slate-500 mt-0.5">
-                    {isScoped ? `di ${scopeLabel}` : `dari ${payload.summary.totalStudents} siswa`}
+                    {isScoped ? `di ${scopeLabel}` : `dari ${effectiveOverallSummary.totalStudents} siswa`}
                   </p>
                 </>
               )}
@@ -439,7 +636,7 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
                     {currentSummary.unsubmittedCount} <span className="text-xs font-medium text-slate-400">siswa</span>
                   </p>
                   <p className="text-[10px] text-slate-400 dark:text-slate-500 mt-0.5">
-                    {isScoped ? `perlu dipantau di ${scopeLabel}` : `dari ${payload.summary.totalStudents} siswa`}
+                    {isScoped ? `perlu dipantau di ${scopeLabel}` : `dari ${effectiveOverallSummary.totalStudents} siswa`}
                   </p>
                 </>
               )}
@@ -483,7 +680,7 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
                   {currentSummary.averageScore} <span className="text-xs font-medium text-slate-400">/ 100</span>
                 </p>
                 <p className="text-[10px] text-slate-400 dark:text-slate-500 mt-0.5">
-                  {isScoped ? `Rerata ${scopeLabel} (Sekolah: ${payload.summary.averageScore})` : 'Rerata seluruh peserta'}
+                  {isScoped ? `Rerata ${scopeLabel} (Sekolah: ${effectiveOverallSummary.averageScore})` : 'Rerata seluruh peserta'}
                 </p>
               </div>
             )}
@@ -504,7 +701,7 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-2">
             <div className="flex items-center gap-2 text-xs font-bold text-slate-800 dark:text-slate-200">
               <BookOpen className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
-              <span>Mata Pelajaran Ujian ({payload.subjects.length} Mapel)</span>
+              <span>Mata Pelajaran Ujian ({effectiveSubjects.length} Mapel)</span>
             </div>
 
             {/* Mobile Subject Dropdown Shortcut */}
@@ -517,7 +714,7 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
                   onChange={e => handleSelectSubject(e.target.value)}
                   className="w-full text-xs font-semibold py-2 px-3 bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 >
-                  {payload.subjects.map(sub => (
+                  {effectiveSubjects.map(sub => (
                     <option key={sub.id} value={sub.id}>
                       {sub.name} ({sub.submittedCount}/{sub.totalStudents} Selesai)
                     </option>
@@ -535,7 +732,7 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
                   <div key={i} className="h-8 w-28 bg-slate-100 dark:bg-slate-800 rounded-xl animate-pulse" />
                 ))}
               </div>
-            ) : payload.subjects.length === 0 ? (
+            ) : effectiveSubjects.length === 0 ? (
               <div className="flex items-center gap-2 p-2 text-xs text-slate-500 dark:text-slate-400">
                 {payload.isLoading ? (
                   <>
@@ -547,7 +744,7 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
                 )}
               </div>
             ) : (
-              payload.subjects.map(sub => {
+              effectiveSubjects.map(sub => {
                 const isActive = sub.id === (payload.activeSubject?.id || selectedSubjectId);
                 return (
                   <button
@@ -574,6 +771,63 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
               })
             )}
           </div>
+
+          {/* Live Google Spreadsheet & Cloud Status Diagnostics Strip */}
+          {!isInitialLoading && activeSubjectObj && (
+            <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px]">
+              {isFetchingLiveSheet ? (
+                <div className="flex items-center gap-2 text-indigo-600 dark:text-indigo-400 font-medium">
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+                  <span>Menarik data langsung dari Google Spreadsheet ({activeSubjectObj.name})...</span>
+                </div>
+              ) : useActiveLive && activeLiveState ? (
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <span className="inline-flex items-center gap-1.5 text-emerald-700 dark:text-emerald-400 font-semibold">
+                    <Wifi className="w-3.5 h-3.5 shrink-0" />
+                    <span>Live Sheet Terhubung · Terakhir cek {activeLiveState.fetchedAt}</span>
+                  </span>
+                  <span className="text-slate-500 dark:text-slate-400">
+                    Sheet: <strong>{activeLiveState.totalSheetStudentRows}</strong> baris siswa ({activeLiveState.matchedUniqueStudents} cocok DB
+                    {activeLiveState.duplicateRowsCount > 0 ? `, ${activeLiveState.duplicateRowsCount} submisi ganda` : ''})
+                  </span>
+                  {activeLiveState.unmatchedRowsCount > 0 && (
+                    <span
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800 font-semibold"
+                      title={activeLiveState.unmatchedSamples.join(' | ')}
+                    >
+                      <AlertTriangle className="w-3 h-3 shrink-0" />
+                      <span>
+                        {activeLiveState.unmatchedRowsCount} baris di Sheet belum cocok dengan data siswa (cek NISN/Nama
+                        {activeLiveState.unmatchedSamples.length > 0 ? `: ${activeLiveState.unmatchedSamples[0]}` : ''})
+                      </span>
+                    </span>
+                  )}
+                </div>
+              ) : activeLiveState && !activeLiveState.allSheetsOk ? (
+                <div className="flex items-center gap-1.5 text-amber-700 dark:text-amber-300 font-medium">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    Tidak dapat membaca Google Sheet langsung ({activeLiveState.firstError?.split('\n')[0] || 'Akses Dibatasi'}). Menampilkan data terakhir dari Cloud
+                    {lastCloudSyncAt ? ` (${lastCloudSyncAt})` : ''}.
+                  </span>
+                </div>
+              ) : activeSubjectUrls.length === 0 ? (
+                <div className="flex items-center gap-1.5 text-slate-500 dark:text-slate-400">
+                  <FileSpreadsheet className="w-3.5 h-3.5 shrink-0" />
+                  <span>
+                    Link Google Spreadsheet belum ditautkan pada mapel ini — menampilkan data dari Cloud
+                    {lastCloudSyncAt ? ` (${lastCloudSyncAt})` : ''}.
+                  </span>
+                </div>
+              ) : null}
+
+              {lastCloudSyncAt && (
+                <span className="text-[10px] text-slate-400 dark:text-slate-500 font-mono shrink-0">
+                  Cloud Sync: {lastCloudSyncAt}
+                </span>
+              )}
+            </div>
+          )}
         </div>
 
         {/* ========================================================= */}

@@ -217,6 +217,7 @@ function toSupabaseExamPackage(pkg: ExamPackage, supabaseAcademicYearId?: string
     end_date: pkg.endDate || new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
     status: pkg.status || 'ACTIVE',
     description: pkg.description || null,
+    updated_at: pkg.updatedAt || new Date().toISOString(),
   };
 }
 
@@ -256,11 +257,11 @@ function toSupabaseTryoutCoreOnly(to: Tryout, supabaseAcademicYearId?: string): 
   const meta: Record<string, unknown> = {
     ...existingMeta,
     packageId: to.packageId,
-    selectedQuestionColumns: to.selectedQuestionColumns,
-    answerKey: to.answerKey,
+    selectedQuestionColumns: to.selectedQuestionColumns ?? null,
+    answerKey: to.answerKey ?? null,
     subjectId: to.subjectId,
     tryoutGroup: to.tryoutGroup ?? existingMeta.tryoutGroup,
-    duplicateSubmissions: to.duplicateSubmissions ?? existingMeta.duplicateSubmissions,
+    duplicateSubmissions: to.duplicateSubmissions ?? existingMeta.duplicateSubmissions ?? null,
     isExternal: isExt,
     source: isExt ? 'EXTERNAL' : 'INTERNAL',
     externalSubjects: to.externalSubjects,
@@ -302,11 +303,11 @@ function toSupabaseTryout(to: Tryout, supabaseAcademicYearId?: string): Record<s
   const meta: Record<string, unknown> = {
     ...existingMeta,
     packageId: to.packageId,
-    selectedQuestionColumns: to.selectedQuestionColumns,
-    answerKey: to.answerKey,
+    selectedQuestionColumns: to.selectedQuestionColumns ?? null,
+    answerKey: to.answerKey ?? null,
     subjectId: to.subjectId,
     tryoutGroup: to.tryoutGroup ?? existingMeta.tryoutGroup,
-    duplicateSubmissions: to.duplicateSubmissions ?? existingMeta.duplicateSubmissions,
+    duplicateSubmissions: to.duplicateSubmissions ?? existingMeta.duplicateSubmissions ?? null,
     isExternal: isExt,
     source: isExt ? 'EXTERNAL' : 'INTERNAL',
     externalSubjects: to.externalSubjects,
@@ -346,12 +347,8 @@ function toSupabaseTryout(to: Tryout, supabaseAcademicYearId?: string): Record<s
     payload.subject_id = null;
   }
 
-  if (to.selectedQuestionColumns && to.selectedQuestionColumns.length > 0) {
-    payload.selected_question_columns = to.selectedQuestionColumns;
-  }
-  if (to.answerKey && to.answerKey.length > 0) {
-    payload.answer_key = to.answerKey;
-  }
+  payload.selected_question_columns = Array.isArray(to.selectedQuestionColumns) ? to.selectedQuestionColumns : [];
+  payload.answer_key = Array.isArray(to.answerKey) ? to.answerKey : [];
 
   if (isValidUuid(to.id)) {
     payload.id = to.id;
@@ -1520,6 +1517,57 @@ class SupabaseDbService {
 
   public async removeTryoutByCode(code: string): Promise<void> {
     return this.removeTryout(undefined, code);
+  }
+
+  /**
+   * Menghapus seluruh data respon, jawaban, dan skor milik satu tryout di Supabase
+   * (misal saat link spreadsheet diganti ke spreadsheet baru atau di-reset).
+   */
+  public async clearTryoutAssessmentData(tryoutId: string): Promise<void> {
+    if (!this.isAvailable() || !supabase || !isValidUuid(tryoutId)) return;
+    try {
+      await supabase.from('answers').delete().eq('tryout_id', tryoutId);
+      await supabase.from('scores').delete().eq('tryout_id', tryoutId);
+      await supabase.from('responses').delete().eq('tryout_id', tryoutId);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.log('clearTryoutAssessmentData exception: ' + msg, 'warn');
+    }
+  }
+
+  /**
+   * Menghapus data siswa pada tryout tertentu yang sudah tidak ada di daftar siswa aktif spreadsheet.
+   */
+  public async pruneTryoutStudentsNotIn(tryoutId: string, keepStudentIds: string[]): Promise<void> {
+    if (!this.isAvailable() || !supabase || !isValidUuid(tryoutId)) return;
+    try {
+      const keepSet = new Set(keepStudentIds.filter(isValidUuid));
+      if (keepSet.size === 0) {
+        await this.clearTryoutAssessmentData(tryoutId);
+        return;
+      }
+      const [scRes, respRes] = await Promise.all([
+        supabase.from('scores').select('student_id').eq('tryout_id', tryoutId),
+        supabase.from('responses').select('student_id').eq('tryout_id', tryoutId),
+      ]);
+      const removeIds = new Set<string>();
+      (scRes.data || []).forEach((r: any) => {
+        if (r.student_id && !keepSet.has(String(r.student_id))) removeIds.add(String(r.student_id));
+      });
+      (respRes.data || []).forEach((r: any) => {
+        if (r.student_id && !keepSet.has(String(r.student_id))) removeIds.add(String(r.student_id));
+      });
+      const toRemove = Array.from(removeIds);
+      for (let i = 0; i < toRemove.length; i += 200) {
+        const chunk = toRemove.slice(i, i + 200);
+        await supabase.from('answers').delete().eq('tryout_id', tryoutId).in('student_id', chunk);
+        await supabase.from('scores').delete().eq('tryout_id', tryoutId).in('student_id', chunk);
+        await supabase.from('responses').delete().eq('tryout_id', tryoutId).in('student_id', chunk);
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.log('pruneTryoutStudentsNotIn exception: ' + msg, 'warn');
+    }
   }
 
   public async syncResponsesAndScores(

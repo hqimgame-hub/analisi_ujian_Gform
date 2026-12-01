@@ -8,6 +8,7 @@ import {
 import { ExamPackage, ClassRoom, Subject, User, Tryout } from '../../types/database';
 import { DatabaseService } from '../../services/database';
 import { ConfirmDialog } from '../ConfirmDialog';
+import { generateUuid } from '../../utils/idUtils';
 
 interface GuruSumatifAssessmentsSectionProps {
   dbService: DatabaseService;
@@ -160,14 +161,17 @@ export const GuruSumatifAssessmentsSection: React.FC<GuruSumatifAssessmentsSecti
         currentUser
       );
 
-      // 2. Update Tryout terkait
+      // 2. Update Tryout terkait & bersihkan data respon lama jika link spreadsheet dihapus
       if (matchTryout) {
+        if (linkType === 'SHEET' || linkType === 'ALL') {
+          dbService.clearTryoutAssessmentData(matchTryout.id, currentUser, 'Menghapus link spreadsheet mapel sumatif');
+        }
         dbService.updateTryout(
           matchTryout.id,
           {
             googleSheetUrl: newSheet,
             googleFormUrl: newForm,
-            ...(linkType === 'SHEET' || linkType === 'ALL' ? { selectedQuestionColumns: undefined } : {}),
+            ...(linkType === 'SHEET' || linkType === 'ALL' ? { selectedQuestionColumns: undefined, answerKey: undefined, duplicateSubmissions: undefined } : {}),
           },
           currentUser
         );
@@ -242,6 +246,14 @@ export const GuruSumatifAssessmentsSection: React.FC<GuruSumatifAssessmentsSecti
       const cleanSheet = editingItem.sheetUrl.trim();
       const cleanForm = editingItem.formUrl.trim();
 
+      const existingTryouts = dbService.getTryouts() || [];
+      const matchTryout = existingTryouts.find(
+        t => t.packageId === pkg.id && t.subjectId === editingItem.subjectId
+      );
+      const prevSubItem = (pkg.subjects || []).find(s => s.subjectId === editingItem.subjectId);
+      const prevSheetUrl = (prevSubItem?.googleSheetUrl || matchTryout?.googleSheetUrl || '').trim();
+      const isSheetChanged = prevSheetUrl !== cleanSheet;
+
       // 1. Update subject slot di exam_packages
       dbService.updateExamPackageSubject(
         editingItem.pkgId,
@@ -254,12 +266,17 @@ export const GuruSumatifAssessmentsSection: React.FC<GuruSumatifAssessmentsSecti
         currentUser
       );
 
-      // 2. Sinkronkan atau buat Tryout pendukung dengan packageId terkait
-      const existingTryouts = dbService.getTryouts() || [];
-      const matchTryout = existingTryouts.find(
-        t => t.packageId === pkg.id && t.subjectId === editingItem.subjectId
-      );
+      // 1b. Jika link spreadsheet diganti atau dikosongkan, bersihkan data nilai/respon lama agar tidak tercampur
+      if (isSheetChanged) {
+        dbService.clearPackageSubjectAssessmentData(
+          pkg.id,
+          editingItem.subjectId,
+          currentUser,
+          cleanSheet ? 'Mengganti link spreadsheet mapel sumatif' : 'Mengosongkan link spreadsheet mapel sumatif'
+        );
+      }
 
+      // 2. Sinkronkan atau buat Tryout pendukung dengan packageId terkait
       const targetClassIds = pkg.targetClassIds || [];
       const targetGrades = pkg.targetGrades || [];
 
@@ -272,7 +289,7 @@ export const GuruSumatifAssessmentsSection: React.FC<GuruSumatifAssessmentsSecti
           {
             googleSheetUrl: cleanSheet,
             googleFormUrl: cleanForm,
-            ...(cleanSheet ? {} : { selectedQuestionColumns: undefined }),
+            ...(isSheetChanged ? { selectedQuestionColumns: undefined, answerKey: undefined, duplicateSubmissions: undefined } : {}),
             title: `${pkg.title} - ${editingItem.subjectName}`,
             assessmentType: pkg.assessmentType,
             targetClassIds: targetClassIds.length > 0 ? targetClassIds : undefined,
@@ -294,7 +311,7 @@ export const GuruSumatifAssessmentsSection: React.FC<GuruSumatifAssessmentsSecti
         );
       } else if (cleanSheet) {
         const newTo: Tryout = {
-          id: `to-sum-${pkg.id}-${editingItem.subjectId}`,
+          id: generateUuid(),
           code: `${pkg.code}-${editingItem.subjectId.slice(-4).toUpperCase()}`,
           title: `${pkg.title} - ${editingItem.subjectName}`,
           academicYearId: pkg.academicYearId,

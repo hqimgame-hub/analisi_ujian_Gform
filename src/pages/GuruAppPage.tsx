@@ -332,9 +332,17 @@ export const GuruAppPage: React.FC<GuruAppPageProps> = ({ currentUser: initialUs
         description: newToDescription.trim() || existing.description,
       };
 
-      // Jika URL Google Sheet berubah, reset kolom agar guru dapat mengonfirmasi ulang
-      if (!isExternal && newToGSheetUrl.trim() !== (existing.googleSheetUrl || '').trim()) {
+      // Jika URL Google Sheet berubah, bersihkan data respon/nilai lama dan reset konfigurasi kolom
+      const sheetUrlChanged = !isExternal && newToGSheetUrl.trim() !== (existing.googleSheetUrl || '').trim();
+      if (sheetUrlChanged) {
+        dbService.clearTryoutAssessmentData(
+          editingTryoutId,
+          currentUser,
+          newToGSheetUrl.trim() ? 'Mengganti link spreadsheet TryOut' : 'Menghapus link spreadsheet TryOut'
+        );
         updates.selectedQuestionColumns = undefined;
+        updates.answerKey = undefined;
+        updates.duplicateSubmissions = undefined;
       }
 
       dbService.updateTryout(editingTryoutId, updates, currentUser);
@@ -942,15 +950,28 @@ export const GuruAppPage: React.FC<GuruAppPageProps> = ({ currentUser: initialUs
       );
 
       if (importableItems.length === 0) {
+        // Jika sheet valid namun belum ada respon siswa (0 valid rows), bersihkan data lama jika sebelumnya sempat terisi
+        const hasOldData =
+          dbService.getScoresByTryout(tryout.id).length > 0 ||
+          dbService.getResponses().some(r => r.tryoutId === tryout.id);
+        if (hasOldData) {
+          dbService.clearTryoutAssessmentData(
+            tryout.id,
+            currentUser,
+            'Spreadsheet tidak memiliki respon siswa valid',
+            { keepColumnConfig: true }
+          );
+        }
         setSheetSyncStatus(prev => ({
           ...prev,
           [tryout.id]: { lastSyncAt: new Date(), status: 'success', newCount: 0, errorMsg: '' },
         }));
         setTryouts(dbService.getTryoutsForTeacher(currentUser));
+        refreshData();
         if (validationResult.summary.answerKeyDetected) {
           triggerToast(`Kunci Jawaban resmi tersimpan (${validationResult.summary.answerKeyExtractedCount} soal). Menunggu respon siswa nyata untuk analisis.`);
         } else {
-          triggerToast(`Sinkronisasi selesai. ${selectedColumns.length} kolom soal dipetakan.`);
+          triggerToast(`Sinkronisasi selesai. ${selectedColumns.length} kolom soal dipetakan (0 respon siswa).`);
         }
         return;
       }
@@ -1017,7 +1038,17 @@ export const GuruAppPage: React.FC<GuruAppPageProps> = ({ currentUser: initialUs
     try {
       const csvText = await GoogleIntegrationService.fetchSheetCsv(tryout.googleSheetUrl);
       const { headers, rows } = GoogleIntegrationService.parseRawSheetText(csvText);
-      if (rows.length === 0) throw new Error('Sheet kosong atau tidak ada baris data.');
+      if (rows.length === 0) {
+        const hasOldData =
+          dbService.getScoresByTryout(tryout.id).length > 0 ||
+          dbService.getResponses().some(r => r.tryoutId === tryout.id);
+        if (hasOldData) {
+          dbService.clearTryoutAssessmentData(tryout.id, currentUser, 'Spreadsheet baru masih kosong (0 baris)');
+          setTryouts(dbService.getTryoutsForTeacher(currentUser));
+          refreshData();
+        }
+        throw new Error('Sheet kosong atau belum ada baris data (respon siswa masih 0).');
+      }
 
       const allDbStudents = dbService.getStudents();
       // Deteksi baris Kunci Jawaban Resmi secara cerdas menggunakan GoogleIntegrationService.detectAnswerKeyRow
@@ -1079,7 +1110,24 @@ export const GuruAppPage: React.FC<GuruAppPageProps> = ({ currentUser: initialUs
     try {
       const csvText = await GoogleIntegrationService.fetchSheetCsv(tryout.googleSheetUrl);
       const { headers, rows } = GoogleIntegrationService.parseRawSheetText(csvText);
-      if (rows.length === 0) throw new Error('Sheet kosong atau tidak ada baris data.');
+      if (rows.length === 0) {
+        const hasOldData =
+          dbService.getScoresByTryout(tryout.id).length > 0 ||
+          dbService.getResponses().some(r => r.tryoutId === tryout.id);
+        if (hasOldData) {
+          dbService.clearTryoutAssessmentData(tryout.id, currentUser, 'Spreadsheet baru masih kosong (0 baris)');
+        }
+        setSheetSyncStatus(prev => ({
+          ...prev,
+          [tryout.id]: { lastSyncAt: new Date(), status: 'success', newCount: 0, errorMsg: '' },
+        }));
+        setTryouts(dbService.getTryoutsForTeacher(currentUser));
+        refreshData();
+        if (isManual) {
+          triggerToast('Spreadsheet terhubung namun masih kosong (0 respon). Data respon lama telah dikosongkan.');
+        }
+        return;
+      }
 
       // Deteksi baris akun kunci jawaban
       const allDbStudents = dbService.getStudents();
@@ -1182,10 +1230,14 @@ export const GuruAppPage: React.FC<GuruAppPageProps> = ({ currentUser: initialUs
     const effectiveFormUrl = subItem?.googleFormUrl || matchTo?.googleFormUrl;
 
     if (matchTo) {
-      if (effectiveSheetUrl && matchTo.googleSheetUrl !== effectiveSheetUrl) {
+      if (effectiveSheetUrl && (matchTo.googleSheetUrl || '').trim() !== effectiveSheetUrl.trim()) {
+        dbService.clearTryoutAssessmentData(matchTo.id, currentUser, 'Sinkronisasi ke link spreadsheet baru');
         matchTo.googleSheetUrl = effectiveSheetUrl;
         matchTo.googleFormUrl = effectiveFormUrl || matchTo.googleFormUrl;
         matchTo.packageId = freshPkg.id;
+        matchTo.selectedQuestionColumns = undefined;
+        matchTo.answerKey = undefined;
+        matchTo.duplicateSubmissions = undefined;
         dbService.saveTryout(matchTo);
       }
       if (matchTo.googleSheetUrl) {
@@ -1201,7 +1253,7 @@ export const GuruAppPage: React.FC<GuruAppPageProps> = ({ currentUser: initialUs
       const targetClassIds = freshPkg.targetClassIds || [];
       const fullSub = subjects.find(s => s.id === subjectId);
       const newTo: Tryout = {
-        id: `to-sum-${freshPkg.id}-${subjectId}`,
+        id: generateUuid(),
         code: `${freshPkg.code}-${subjectId.slice(-4).toUpperCase()}`,
         title: `${freshPkg.title} - ${fullSub?.name || 'Mapel'}`,
         academicYearId: freshPkg.academicYearId,

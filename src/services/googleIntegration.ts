@@ -1,5 +1,5 @@
 ﻿import {
-  Student, Question, Tryout, Subject, SheetImportPreviewItem,
+  Student, ClassRoom, Question, Tryout, Subject, SheetImportPreviewItem,
   ColumnMappingConfig, SheetImportSummary, Response, Answer, Score, User, DuplicateSubmissionInfo
 } from '../types/database';
 import { ScoringService } from './scoring';
@@ -144,9 +144,12 @@ export class GoogleIntegrationService {
 
     for (const targetUrl of candidateUrls) {
       try {
-        const response = await fetch(targetUrl, {
+        const sep = targetUrl.includes('?') ? '&' : '?';
+        const cacheBustedUrl = `${targetUrl}${sep}_t=${Date.now()}`;
+        const response = await fetch(cacheBustedUrl, {
           method: 'GET',
           credentials: 'omit', // Hindari mengirim credential Google account yang dapat memicu interactive login redirect
+          cache: 'no-store',
           headers: {
             Accept: 'text/csv, text/plain, */*',
           },
@@ -2503,12 +2506,19 @@ export class GoogleIntegrationService {
     });
 
     // Save to Database Service with idempotency
+    // Untuk GOOGLE_FORM_SYNC penuh, pangkas data siswa lama yang sudah dihapus dari Google Sheet
     dbService.saveImportedResponsesAndScores(
       tryout.id,
       newResponses,
       newAnswers,
       newScores,
-      currentUser
+      currentUser,
+      sourceMetadata.sourceType === 'GOOGLE_FORM_SYNC'
+        ? {
+            pruneMissingStudents: true,
+            activeStudentIds: importableItems.map(i => i.studentId!).filter(Boolean),
+          }
+        : undefined
     );
 
     // Write comprehensive AUDIT LOG matching requirements
@@ -3188,5 +3198,228 @@ export class GoogleIntegrationService {
   }
 
   // ─── Auto-Sync Helpers (Feature: Poll Google Sheet CSV every 5 min) ──────────
+
+  /**
+   * Parse timestamp string dari Google Form CSV (format ISO, MM/DD/YYYY HH:mm:ss, atau DD/MM/YYYY HH.mm.ss)
+   */
+  public static parseSheetTimestamp(rawTs?: string): string | undefined {
+    if (!rawTs || !rawTs.trim()) return undefined;
+    const trimmed = rawTs.trim();
+
+    // Format Indonesia/Google Sheets: DD/MM/YYYY HH.mm.ss atau DD/MM/YYYY HH:mm:ss
+    const idMatch = trimmed.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})(?:\s+(\d{1,2})[:.](\d{1,2})(?:[:.](\d{1,2}))?)?$/);
+    if (idMatch) {
+      const part1 = parseInt(idMatch[1], 10);
+      const part2 = parseInt(idMatch[2], 10);
+      const year = parseInt(idMatch[3], 10);
+      const hour = idMatch[4] ? parseInt(idMatch[4], 10) : 0;
+      const min = idMatch[5] ? parseInt(idMatch[5], 10) : 0;
+      const sec = idMatch[6] ? parseInt(idMatch[6], 10) : 0;
+      // Google Form default US locale (MM/DD/YYYY) vs ID locale (DD/MM/YYYY)
+      const isDayFirst = part1 > 12;
+      const day = isDayFirst ? part1 : part2;
+      const month = (isDayFirst ? part2 : part1) - 1;
+      const dt = new Date(year, month, day, hour, min, sec);
+      if (!isNaN(dt.getTime())) return dt.toISOString();
+    }
+
+    const parsed = new Date(trimmed);
+    if (!isNaN(parsed.getTime())) {
+      return parsed.toISOString();
+    }
+    return undefined;
+  }
+
+  /**
+   * Pembacaan Live Read-Only Google Spreadsheet untuk Halaman Monitoring Publik (/rekap).
+   * Menarik CSV langsung dari Google Sheets secara real-time tanpa mengubah Bank Soal
+   * dan mengembalikan status pengerjaan siswa, skor mentah GForm, serta diagnosa baris yang tidak cocok.
+   */
+  public static async fetchLiveSheetMonitoringSnapshot(
+    sheetUrls: string[],
+    dbStudents: Student[],
+    _allClasses: ClassRoom[] = [],
+    maxScore = 100
+  ): Promise<{
+    fetchedAt: string;
+    sheetStatuses: Array<{ url: string; ok: boolean; error?: string; rowCount: number }>;
+    matchedByStudentId: Map<string, { score?: number; submittedAt?: string }>;
+    totalSheetStudentRows: number;
+    matchedUniqueStudents: number;
+    unmatchedRowsCount: number;
+    unmatchedSamples: string[];
+    duplicateRowsCount: number;
+    answerKeyRowCount: number;
+  }> {
+    const cleanUrls = Array.from(new Set((sheetUrls || []).map(u => (u || '').trim()).filter(Boolean)));
+    const matchedByStudentId = new Map<string, { score?: number; submittedAt?: string }>();
+    const sheetStatuses: Array<{ url: string; ok: boolean; error?: string; rowCount: number }> = [];
+    const unmatchedSamples: string[] = [];
+
+    let totalSheetStudentRows = 0;
+    let unmatchedRowsCount = 0;
+    let duplicateRowsCount = 0;
+    let answerKeyRowCount = 0;
+    const seenMatchedStudentIds = new Set<string>();
+
+    const nonKeyStudents = (dbStudents || []).filter(s => !s.isAnswerKeyAccount);
+
+    for (const url of cleanUrls) {
+      try {
+        const csvText = await this.fetchSheetCsv(url);
+        const { headers, rows } = this.parseRawSheetText(csvText);
+
+        if (!rows || rows.length === 0) {
+          sheetStatuses.push({ url, ok: true, rowCount: 0 });
+          continue;
+        }
+
+        const { keyRow } = this.detectAnswerKeyRow(headers, rows, dbStudents);
+        const nisnCol = this.autoDetectNisnColumn(headers, rows, dbStudents);
+        const nameCol = this.autoDetectNameColumn(headers);
+        const scoreCol = this.autoDetectScoreColumn(headers);
+        const timestampCol = headers.find(h => {
+          const l = h.toLowerCase().trim();
+          return l.includes('timestamp') || l === 'waktu' || l.startsWith('waktu pengiriman') || l === 'tanggal' || l === 'date';
+        }) || '';
+
+        const extractVal = (row: Record<string, string>, primaryCol: string, keywords: string[], requireDigit = false): string => {
+          const primary = (primaryCol ? row[primaryCol] : '')?.trim() || '';
+          if (primary && (!requireDigit || /\d/.test(primary))) return primary;
+          for (const [k, v] of Object.entries(row)) {
+            if (!v || !String(v).trim()) continue;
+            const lk = k.toLowerCase();
+            if (keywords.some(kw => lk === kw || lk.includes(kw))) {
+              const clean = String(v).trim();
+              if (!requireDigit || /\d/.test(clean)) return clean;
+            }
+          }
+          return primary;
+        };
+
+        let sheetStudentRowCount = 0;
+
+        for (const row of rows) {
+          if (keyRow && row === keyRow) {
+            answerKeyRowCount++;
+            continue;
+          }
+
+          const rawNisn = extractVal(row, nisnCol, ['nisn', 'no. peserta', 'nomor peserta', 'nomor induk', 'no induk'], true);
+          const rawName = extractVal(row, nameCol, ['nama lengkap', 'nama siswa', 'nama peserta', 'nama']);
+
+          if (/kunci|answer\s*key|master\s*key/i.test(rawName) || /kunci|answer\s*key|master\s*key/i.test(rawNisn) || rawNisn === '0000000000' || rawNisn === '9999999999') {
+            answerKeyRowCount++;
+            continue;
+          }
+
+          const cleanNisn = this.normalizeNisn(rawNisn);
+          const isDbKeyAccount = dbStudents.some(
+            s => s.isAnswerKeyAccount && (this.isNisnMatching(rawNisn, s.nisn) || (cleanNisn && this.isNisnMatching(cleanNisn, s.nisn)))
+          );
+          if (isDbKeyAccount) {
+            answerKeyRowCount++;
+            continue;
+          }
+
+          // Abaikan baris yang benar-benar kosong seluruh selnya
+          const hasAnyContent = Object.values(row).some(v => v && String(v).trim().length > 0);
+          if (!hasAnyContent) continue;
+
+          sheetStudentRowCount++;
+          totalSheetStudentRows++;
+
+          // Cocokkan ke siswa DB (NISN -> NIS -> Email -> Nama)
+          let matchedStudent: Student | undefined =
+            nonKeyStudents.find(s => this.isNisnMatching(rawNisn, s.nisn)) ||
+            (cleanNisn ? nonKeyStudents.find(s => this.isNisnMatching(cleanNisn, s.nisn)) : undefined);
+
+          if (!matchedStudent && rawNisn) {
+            matchedStudent = nonKeyStudents.find(s => s.nis && (s.nis.trim() === rawNisn || this.isNisnMatching(rawNisn, s.nis)));
+          }
+
+          if (!matchedStudent) {
+            const emailVal = (row['Email Address'] || row['email'] || row['Email'] || '').trim().toLowerCase();
+            if (emailVal) {
+              matchedStudent = nonKeyStudents.find(s => (s.email && s.email.trim().toLowerCase() === emailVal) || (s.nisn && emailVal.includes(s.nisn)));
+            }
+          }
+
+          if (!matchedStudent && rawName && rawName.length >= 3) {
+            const normName = rawName.toLowerCase().replace(/[^a-z0-9]/g, '');
+            const nameMatches = nonKeyStudents.filter(s => {
+              const sn = s.name.toLowerCase().replace(/[^a-z0-9]/g, '');
+              return sn === normName || (sn.length > 5 && (sn.includes(normName) || normName.includes(sn)));
+            });
+            if (nameMatches.length === 1) {
+              matchedStudent = nameMatches[0];
+            }
+          }
+
+          if (!matchedStudent) {
+            unmatchedRowsCount++;
+            if (unmatchedSamples.length < 5) {
+              const label = [rawName || 'Tanpa Nama', rawNisn ? `NISN: ${rawNisn}` : 'NISN kosong'].join(' · ');
+              unmatchedSamples.push(label);
+            }
+            continue;
+          }
+
+          if (seenMatchedStudentIds.has(matchedStudent.id)) {
+            duplicateRowsCount++;
+          } else {
+            seenMatchedStudentIds.add(matchedStudent.id);
+          }
+
+          // Parse score if present
+          let scoreNum: number | undefined = undefined;
+          if (scoreCol && row[scoreCol]) {
+            const rawScoreStr = String(row[scoreCol]).trim();
+            if (rawScoreStr.includes('/')) {
+              const parts = rawScoreStr.split('/');
+              const num = parseFloat(parts[0].trim().replace(',', '.'));
+              const denom = parseFloat(parts[1].trim().replace(',', '.'));
+              if (!isNaN(num) && !isNaN(denom) && denom > 0) {
+                scoreNum = Math.round(((num / denom) * maxScore) * 100) / 100;
+              }
+            } else {
+              const parsed = parseFloat(rawScoreStr.replace(',', '.'));
+              if (!isNaN(parsed)) scoreNum = parsed;
+            }
+          }
+
+          const rawTs = timestampCol ? row[timestampCol] : '';
+          const submittedAt = this.parseSheetTimestamp(rawTs);
+
+          // Baris terakhir di sheet menimpa baris sebelumnya (latest submission wins)
+          matchedByStudentId.set(matchedStudent.id, {
+            score: scoreNum,
+            submittedAt,
+          });
+        }
+
+        sheetStatuses.push({ url, ok: true, rowCount: sheetStudentRowCount });
+      } catch (err: any) {
+        sheetStatuses.push({
+          url,
+          ok: false,
+          error: err?.message || 'Gagal membaca Google Spreadsheet.',
+          rowCount: 0,
+        });
+      }
+    }
+
+    return {
+      fetchedAt: new Date().toISOString(),
+      sheetStatuses,
+      matchedByStudentId,
+      totalSheetStudentRows,
+      matchedUniqueStudents: seenMatchedStudentIds.size,
+      unmatchedRowsCount,
+      unmatchedSamples,
+      duplicateRowsCount,
+      answerKeyRowCount,
+    };
+  }
 
 }

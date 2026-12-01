@@ -480,6 +480,9 @@ export interface MonitoringSubjectItem {
   name: string;
   code: string;
   tryoutId?: string;
+  tryoutIds?: string[];
+  googleSheetUrl?: string;
+  googleSheetUrls?: string[];
   passingGrade?: number;
   totalStudents: number;
   submittedCount: number;

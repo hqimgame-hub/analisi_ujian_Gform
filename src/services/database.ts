@@ -88,6 +88,7 @@ export class DatabaseService {
   private pendingTryoutIds = new Set<string>();
   private pendingPackageIds = new Set<string>();
   private pendingExplanationIds = new Set<string>();
+  private pendingScoreTryoutIds = new Set<string>();
   private focusSyncHandler: (() => void) | null = null;
   private visibilitySyncHandler: (() => void) | null = null;
 
@@ -251,6 +252,36 @@ export class DatabaseService {
           );
           sc.responseId = matchingResp ? matchingResp.id : generateUuid();
           changed = true;
+        }
+      });
+    }
+
+    // 7b. Standarisasi Tryout ID ke UUID (misal ID warisan 'to-sum-...' yang gagal disinkronkan ke Supabase)
+    if (this.state.tryouts) {
+      this.state.tryouts.forEach(t => {
+        if (!isValidUuid(t.id)) {
+          const oldToId = t.id;
+          const newToUuid = generateUuid();
+          t.id = newToUuid;
+          changed = true;
+          (this.state.scores || []).forEach(sc => {
+            if (sc.tryoutId === oldToId) sc.tryoutId = newToUuid;
+          });
+          (this.state.responses || []).forEach(r => {
+            if (r.tryoutId === oldToId) r.tryoutId = newToUuid;
+          });
+          (this.state.answers || []).forEach(a => {
+            if (a.tryoutId === oldToId) a.tryoutId = newToUuid;
+          });
+          (this.state.tryoutSubjects || []).forEach(ts => {
+            if (ts.tryoutId === oldToId) ts.tryoutId = newToUuid;
+          });
+          (this.state.tryoutQuestions || []).forEach(tq => {
+            if (tq.tryoutId === oldToId) tq.tryoutId = newToUuid;
+          });
+          (this.state.explanations || []).forEach(ex => {
+            if (ex.tryoutId === oldToId) ex.tryoutId = newToUuid;
+          });
         }
       });
     }
@@ -748,7 +779,7 @@ export class DatabaseService {
     responses?: Response[];
     scores?: Score[];
     explanations?: Explanation[];
-  }): boolean {
+  }, reconcileScoresAndResponses = true): boolean {
     let changed = false;
 
     // Merge users (by email) — update existing too
@@ -1023,15 +1054,27 @@ export class DatabaseService {
           changed = true;
         } else {
           const local = this.state.examPackages[idx];
-          // Compare subjects' googleSheetUrl as well so URL changes sync across devices
-          const localSubsJson = JSON.stringify((local.subjects || []).map((s: any) => ({ code: s.code, url: s.googleSheetUrl })));
-          const cloudSubsJson = JSON.stringify((cloudPkg.subjects || []).map((s: any) => ({ code: s.code, url: s.googleSheetUrl })));
+          // Compare subjects' metadata including subjectId, googleSheetUrl, googleFormUrl, enrolledStudentIds
+          const mapSubSig = (subs: any[]) =>
+            JSON.stringify(
+              (subs || []).map((s: any) => ({
+                sid: s.subjectId,
+                url: s.googleSheetUrl || '',
+                form: s.googleFormUrl || '',
+                enr: s.enrolledStudentIds || [],
+                upd: s.updatedAt || '',
+              }))
+            );
+          const localSubsJson = mapSubSig(local.subjects);
+          const cloudSubsJson = mapSubSig(cloudPkg.subjects);
           if (
             local.id !== cloudPkg.id ||
             local.title !== cloudPkg.title ||
             local.status !== cloudPkg.status ||
             local.assessmentType !== cloudPkg.assessmentType ||
             local.updatedAt !== cloudPkg.updatedAt ||
+            JSON.stringify(local.targetGrades || []) !== JSON.stringify(cloudPkg.targetGrades || []) ||
+            JSON.stringify(local.targetClassIds || []) !== JSON.stringify(cloudPkg.targetClassIds || []) ||
             localSubsJson !== cloudSubsJson
           ) {
             this.state.examPackages[idx] = { ...local, ...cloudPkg, id: cloudPkg.id || local.id };
@@ -1085,14 +1128,17 @@ export class DatabaseService {
           changed = true;
         } else {
           const local = this.state.tryouts[idx];
-          const mergedSelectedCols =
-            cloudTo.selectedQuestionColumns && cloudTo.selectedQuestionColumns.length > 0
-              ? cloudTo.selectedQuestionColumns
-              : local.selectedQuestionColumns;
-          const mergedAnswerKey =
-            cloudTo.answerKey && cloudTo.answerKey.length > 0
-              ? cloudTo.answerKey
-              : local.answerKey;
+          const urlChangedInCloud = (cloudTo.googleSheetUrl || '') !== (local.googleSheetUrl || '');
+          const mergedSelectedCols = urlChangedInCloud
+            ? cloudTo.selectedQuestionColumns
+            : (cloudTo.selectedQuestionColumns && cloudTo.selectedQuestionColumns.length > 0
+                ? cloudTo.selectedQuestionColumns
+                : local.selectedQuestionColumns);
+          const mergedAnswerKey = urlChangedInCloud
+            ? cloudTo.answerKey
+            : (cloudTo.answerKey && cloudTo.answerKey.length > 0
+                ? cloudTo.answerKey
+                : local.answerKey);
 
           const authoritativeId = cloudTo.id || local.id;
           const oldToId = local.id;
@@ -1316,7 +1362,7 @@ export class DatabaseService {
     }
 
     // Merge scores
-    if (cloud.scores && Array.isArray(cloud.scores) && cloud.scores.length > 0) {
+    if (cloud.scores && Array.isArray(cloud.scores)) {
       if (!this.state.scores) this.state.scores = [];
       // Deduplicate local scores by (tryoutId, studentId) first
       const localScoresDedup = new Map<string, Score>();
@@ -1380,10 +1426,25 @@ export class DatabaseService {
           }
         }
       });
+
+      // Rekonsiliasi skor yang sudah dihapus/direset di cloud (misal saat ganti link spreadsheet)
+      if (reconcileScoresAndResponses && this.supabaseInitDone && !this.isPushingCloud && Array.isArray(cloud.tryouts)) {
+        const cloudTryoutIds = new Set(cloud.tryouts.map(t => t.id));
+        const cloudScoreKeys = new Set(cloud.scores.map(cs => `${cs.tryoutId}:${cs.studentId}`));
+        const beforeScoreCount = this.state.scores.length;
+        this.state.scores = this.state.scores.filter(s => {
+          if (!cloudTryoutIds.has(s.tryoutId)) return true;
+          if (this.pendingScoreTryoutIds.has(s.tryoutId)) return true;
+          return cloudScoreKeys.has(`${s.tryoutId}:${s.studentId}`);
+        });
+        if (this.state.scores.length !== beforeScoreCount) {
+          changed = true;
+        }
+      }
     }
 
     // Merge responses
-    if (cloud.responses && Array.isArray(cloud.responses) && cloud.responses.length > 0) {
+    if (cloud.responses && Array.isArray(cloud.responses)) {
       if (!this.state.responses) this.state.responses = [];
       cloud.responses.forEach(cloudResp => {
         const idx = this.state.responses.findIndex(
@@ -1400,6 +1461,39 @@ export class DatabaseService {
           changed = true;
         }
       });
+
+      // Rekonsiliasi respon & jawaban yang sudah dihapus/direset di cloud
+      if (reconcileScoresAndResponses && this.supabaseInitDone && !this.isPushingCloud && Array.isArray(cloud.tryouts)) {
+        const cloudTryoutIds = new Set(cloud.tryouts.map(t => t.id));
+        const cloudRespKeys = new Set(cloud.responses.map(cr => `${cr.tryoutId}:${cr.studentId}`));
+        const cloudScoreKeys = new Set((cloud.scores || []).map(cs => `${cs.tryoutId}:${cs.studentId}`));
+        const beforeRespCount = this.state.responses.length;
+        this.state.responses = this.state.responses.filter(r => {
+          if (!cloudTryoutIds.has(r.tryoutId)) return true;
+          if (this.pendingScoreTryoutIds.has(r.tryoutId)) return true;
+          return cloudRespKeys.has(`${r.tryoutId}:${r.studentId}`);
+        });
+        if (this.state.responses.length !== beforeRespCount) {
+          changed = true;
+        }
+
+        if (Array.isArray(this.state.answers)) {
+          const beforeAnsCount = this.state.answers.length;
+          this.state.answers = this.state.answers.filter(a => {
+            if (!cloudTryoutIds.has(a.tryoutId)) return true;
+            if (this.pendingScoreTryoutIds.has(a.tryoutId)) return true;
+            const k = `${a.tryoutId}:${a.studentId}`;
+            return cloudRespKeys.has(k) || cloudScoreKeys.has(k);
+          });
+          if (this.state.answers.length !== beforeAnsCount) {
+            changed = true;
+          }
+        }
+      }
+    }
+
+    if (changed) {
+      this.clearCachedLiveMonitoringPayload();
     }
 
     // Merge explanations (Pembahasan Soal)
@@ -1634,7 +1728,7 @@ export class DatabaseService {
     try {
       const cloudState = await sdb.fetchCoreState();
       if (!cloudState) return;
-      const hadChanges = this.mergeCloudState(cloudState);
+      const hadChanges = this.mergeCloudState(cloudState, !pushUnsynced);
       if (hadChanges) {
         this.persistState();
         this.rebuildIndexes();
@@ -1880,6 +1974,15 @@ export class DatabaseService {
     }
   }
 
+  public clearCachedLiveMonitoringPayload(): void {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    try {
+      localStorage.removeItem(LIVE_MONITORING_PAYLOAD_CACHE_KEY);
+    } catch {
+      // ignore
+    }
+  }
+
   public getCachedLiveMonitoringPayload(targetSubjectId?: string): LiveMonitoringPayload | undefined {
     if (typeof window === 'undefined' || !window.localStorage) return undefined;
     try {
@@ -1888,10 +1991,7 @@ export class DatabaseService {
         const parsed: LiveMonitoringPayload = JSON.parse(raw);
         if (parsed && Array.isArray(parsed.subjects) && parsed.subjects.length > 0 && Array.isArray(parsed.students)) {
           if (targetSubjectId && parsed.activeSubject?.id !== targetSubjectId) {
-            const matchedSub = parsed.subjects.find(s => s.id === targetSubjectId);
-            if (matchedSub) {
-              parsed.activeSubject = matchedSub;
-            }
+            return undefined;
           }
           return parsed;
         }
@@ -2293,6 +2393,8 @@ export class DatabaseService {
     const subjectItemsMap = new Map<string, {
       subject: Subject;
       tryoutIds: string[];
+      googleSheetUrls: string[];
+      enrolledStudentIdsSet: Set<string> | null;
       passingGrade: number;
     }>();
 
@@ -2362,27 +2464,67 @@ export class DatabaseService {
 
         // Agregasi seluruh mapel dari paket-paket terpilih
         selectedPackages.forEach(pkg => {
+          // Tentukan rombel milik paket ini untuk menghitung peserta selektif per paket dengan akurat
+          const pkgClasses = (pkg.targetClassIds && pkg.targetClassIds.length > 0)
+            ? allClasses.filter(c => pkg.targetClassIds.includes(c.id))
+            : ((pkg.targetGrades && pkg.targetGrades.length > 0)
+                ? allClasses.filter(c => pkg.targetGrades.includes(c.gradeLevel))
+                : allClasses);
+          const pkgClassIds = new Set(pkgClasses.map(c => c.id));
+          const pkgStudents = allStudents.filter(st => pkgClassIds.has(st.classId));
+
           (pkg.subjects || []).forEach(ps => {
             const sub = this.state.subjects.find(s => s.id === ps.subjectId);
             if (sub) {
-              const matchingTryouts = allTryouts.filter(t =>
-                (t.packageId === pkg.id && (t.subjectId === sub.id || !t.subjectId)) ||
-                (t.packageId === pkg.id && t.title.toLowerCase().includes(sub.name.toLowerCase()))
-              );
+              const psSheetUrl = (ps.googleSheetUrl || '').trim();
+              const subNameLower = (sub.name || '').toLowerCase().trim();
+              const subCodeLower = (sub.code || '').toLowerCase().trim();
+              // Pencocokan KETAT: jangan pernah meminjam tryout milik mapel lain (no anyPkgTryout fallback)
+              const matchingTryouts = allTryouts.filter(t => {
+                if (t.packageId !== pkg.id) return false;
+                if (t.subjectId) return t.subjectId === sub.id;
+                if (psSheetUrl && t.googleSheetUrl && t.googleSheetUrl.trim() === psSheetUrl) return true;
+                const tTitle = (t.title || '').toLowerCase();
+                const tCode = (t.code || '').toLowerCase();
+                return (subNameLower && tTitle.includes(subNameLower)) || (subCodeLower && tCode.endsWith(`-${subCodeLower}`));
+              });
               const tryoutIds = matchingTryouts.map(t => t.id);
-              if (tryoutIds.length === 0) {
-                const anyPkgTryout = allTryouts.find(t => t.packageId === pkg.id);
-                if (anyPkgTryout) tryoutIds.push(anyPkgTryout.id);
-              }
+
+              const sheetUrlSet = new Set<string>();
+              if (psSheetUrl) sheetUrlSet.add(psSheetUrl);
+              matchingTryouts.forEach(t => {
+                if (t.googleSheetUrl && t.googleSheetUrl.trim()) {
+                  sheetUrlSet.add(t.googleSheetUrl.trim());
+                }
+              });
+
+              const hasCustomEnrollment = Array.isArray(ps.enrolledStudentIds) && ps.enrolledStudentIds.length > 0;
+              const pkgSubStudentIds = hasCustomEnrollment
+                ? ps.enrolledStudentIds!
+                : pkgStudents.map(st => st.id);
+
               const existing = subjectItemsMap.get(sub.id);
               if (existing) {
                 tryoutIds.forEach(id => {
                   if (!existing.tryoutIds.includes(id)) existing.tryoutIds.push(id);
                 });
+                sheetUrlSet.forEach(u => {
+                  if (!existing.googleSheetUrls.includes(u)) existing.googleSheetUrls.push(u);
+                });
+                if (hasCustomEnrollment || existing.enrolledStudentIdsSet !== null) {
+                  if (existing.enrolledStudentIdsSet === null) {
+                    // Paket sebelumnya memakai semua siswa di rombel paket sebelumnya, gabungkan dengan peserta selektif paket ini
+                    existing.enrolledStudentIdsSet = new Set<string>(pkgSubStudentIds);
+                  } else {
+                    pkgSubStudentIds.forEach(id => existing.enrolledStudentIdsSet!.add(id));
+                  }
+                }
               } else {
                 subjectItemsMap.set(sub.id, {
                   subject: sub,
                   tryoutIds,
+                  googleSheetUrls: Array.from(sheetUrlSet),
+                  enrolledStudentIdsSet: hasCustomEnrollment ? new Set<string>(pkgSubStudentIds) : null,
                   passingGrade: ps.passingGrade || sub.passingGrade || 75
                 });
               }
@@ -2418,10 +2560,15 @@ export class DatabaseService {
           const existing = subjectItemsMap.get(sub.id);
           if (existing) {
             if (!existing.tryoutIds.includes(t.id)) existing.tryoutIds.push(t.id);
+            if (t.googleSheetUrl?.trim() && !existing.googleSheetUrls.includes(t.googleSheetUrl.trim())) {
+              existing.googleSheetUrls.push(t.googleSheetUrl.trim());
+            }
           } else {
             subjectItemsMap.set(sub.id, {
               subject: sub,
               tryoutIds: [t.id],
+              googleSheetUrls: t.googleSheetUrl?.trim() ? [t.googleSheetUrl.trim()] : [],
+              enrolledStudentIdsSet: null,
               passingGrade: t.scoringConfig?.passingGrade || sub.passingGrade || 75
             });
           }
@@ -2434,6 +2581,8 @@ export class DatabaseService {
         subjectItemsMap.set(sub.id, {
           subject: sub,
           tryoutIds: [],
+          googleSheetUrls: [],
+          enrolledStudentIdsSet: null,
           passingGrade: sub.passingGrade || 75
         });
       });
@@ -2448,12 +2597,18 @@ export class DatabaseService {
     const filteredClassIds = new Set(filteredClasses.map(c => c.id));
 
     let eligibleStudents = allStudents;
-    if (filteredClassIds.size > 0 && targetClassIds.length > 0) {
+    if (filteredClassIds.size > 0 && (targetClassIds.length > 0 || targetGrades.length > 0)) {
       eligibleStudents = allStudents.filter(s => filteredClassIds.has(s.classId));
     }
 
+    const getEligibleForSubject = (enrolledSet: Set<string> | null): Student[] => {
+      if (!enrolledSet) return eligibleStudents;
+      return eligibleStudents.filter(st => enrolledSet.has(st.id));
+    };
+
     const subjectList: MonitoringSubjectItem[] = [];
-    subjectItemsMap.forEach(({ subject, tryoutIds, passingGrade }, subId) => {
+    subjectItemsMap.forEach(({ subject, tryoutIds, googleSheetUrls, enrolledStudentIdsSet, passingGrade }, subId) => {
+      const subEligibleStudents = getEligibleForSubject(enrolledStudentIdsSet);
       let submittedCount = 0;
       if (tryoutIds.length > 0) {
         const submittedStudentIds = new Set<string>();
@@ -2463,15 +2618,19 @@ export class DatabaseService {
         allResponses.forEach(r => {
           if (tryoutIds.includes(r.tryoutId)) submittedStudentIds.add(r.studentId);
         });
-        submittedCount = eligibleStudents.filter(st => submittedStudentIds.has(st.id)).length;
+        submittedCount = subEligibleStudents.filter(st => submittedStudentIds.has(st.id)).length;
       }
 
       subjectList.push({
         id: subId,
         name: subject.name,
         code: subject.code,
+        tryoutId: tryoutIds[0],
+        tryoutIds,
+        googleSheetUrl: googleSheetUrls[0],
+        googleSheetUrls,
         passingGrade,
-        totalStudents: eligibleStudents.length,
+        totalStudents: subEligibleStudents.length,
         submittedCount
       });
     });
@@ -2481,6 +2640,7 @@ export class DatabaseService {
       : (subjectList[0]?.id || '');
     const activeSubjectInfo = activeSubjectId ? subjectItemsMap.get(activeSubjectId) : undefined;
     const activeSubjectItem = subjectList.find(s => s.id === activeSubjectId);
+    const activeEligibleStudents = getEligibleForSubject(activeSubjectInfo?.enrolledStudentIdsSet || null);
 
     const activeTryoutIds = activeSubjectInfo?.tryoutIds || [];
     const activePassingGrade = activeSubjectInfo?.passingGrade || 75;
@@ -2501,7 +2661,7 @@ export class DatabaseService {
       });
     }
 
-    const studentRows: StudentMonitoringItem[] = eligibleStudents.map(student => {
+    const studentRows: StudentMonitoringItem[] = activeEligibleStudents.map(student => {
       const cls = allClasses.find(c => c.id === student.classId);
       const scoreObj = studentScoreMap.get(student.id);
       const respObj = studentResponseMap.get(student.id);
@@ -3588,6 +3748,7 @@ export class DatabaseService {
         `Memperbarui tautan/konfigurasi mapel ${subj?.name || subjectId} pada Paket ${pkg.title}`
       );
     }
+    this.clearCachedLiveMonitoringPayload();
     this.persistState();
     if (this.supabaseSyncEnabled) sdb.syncExamPackage(pkg).catch(() => {});
     return subItem;
@@ -3661,6 +3822,9 @@ export class DatabaseService {
   // TRYOUTS CRUD & MANAGEMENT
   public getTryouts(): Tryout[] { return this.state.tryouts; }
   public saveTryout(to: Tryout): Tryout {
+    if (!to.id || !isValidUuid(to.id)) {
+      to.id = generateUuid();
+    }
     // Bebaskan kode dan ID dari tombstone agar kode ini aktif dan bisa digunakan kembali (reusable)
     this.removeDeletedTryoutIdentifier(to.id, to.code);
     const existingByCodeIdx = this.state.tryouts.findIndex(
@@ -3677,6 +3841,7 @@ export class DatabaseService {
         this.state.tryouts.push(to);
       }
     }
+    this.clearCachedLiveMonitoringPayload();
     this.persistState();
     this.notifyListeners();
     if (this.supabaseSyncEnabled) {
@@ -3722,10 +3887,87 @@ export class DatabaseService {
     this.assertAdminOrTeacher(currentUser, 'UPDATE_TRYOUT');
     this.state.tryouts = this.state.tryouts.map(t => t.id === id ? { ...t, ...updates } : t);
     this.logAudit(currentUser, 'UPDATE_TRYOUT', 'TRYOUT', `Memperbarui data Try Out ID: ${id}`);
+    this.clearCachedLiveMonitoringPayload();
     this.persistState();
     this.notifyListeners();
     const updated = this.state.tryouts.find(t => t.id === id);
     if (this.supabaseSyncEnabled && updated) sdb.syncTryout(updated).catch(() => {});
+  }
+
+  /**
+   * Menghapus seluruh data nilai, respon, jawaban, dan pemetaan kolom pada tryout tertentu
+   * (dipanggil saat guru/admin mengganti atau menghapus tautan Google Spreadsheet agar data baru mulai bersih/kosong).
+   */
+  public clearTryoutAssessmentData(
+    tryoutId: string,
+    currentUser?: any,
+    reason = 'Perubahan link spreadsheet',
+    options?: { keepColumnConfig?: boolean }
+  ): void {
+    const to = this.state.tryouts.find(t => t.id === tryoutId);
+    if (!to) return;
+
+    const prevScoreCount = (this.state.scores || []).filter(s => s.tryoutId === tryoutId).length;
+    const prevRespCount = (this.state.responses || []).filter(r => r.tryoutId === tryoutId).length;
+
+    this.state.scores = (this.state.scores || []).filter(s => s.tryoutId !== tryoutId);
+    this.state.responses = (this.state.responses || []).filter(r => r.tryoutId !== tryoutId);
+    this.state.answers = (this.state.answers || []).filter(a => a.tryoutId !== tryoutId);
+
+    this.state.tryouts = this.state.tryouts.map(t =>
+      t.id === tryoutId
+        ? {
+            ...t,
+            selectedQuestionColumns: options?.keepColumnConfig ? t.selectedQuestionColumns : undefined,
+            answerKey: options?.keepColumnConfig ? t.answerKey : undefined,
+            duplicateSubmissions: undefined,
+          }
+        : t
+    );
+
+    if (currentUser && (prevScoreCount > 0 || prevRespCount > 0)) {
+      this.logAudit(
+        currentUser,
+        'RESET_TRYOUT_RESPONSES',
+        'TRYOUT',
+        `Mereset ${prevScoreCount} nilai & ${prevRespCount} respon pada '${to.title}' (${reason})`
+      );
+    }
+
+    this.clearCachedLiveMonitoringPayload();
+    this.persistState();
+    this.rebuildIndexes();
+    this.notifyListeners();
+
+    const updatedTo = this.state.tryouts.find(t => t.id === tryoutId);
+    if (this.supabaseSyncEnabled) {
+      this.pendingScoreTryoutIds.add(tryoutId);
+      (async () => {
+        this.isPushingCloud = true;
+        try {
+          await sdb.clearTryoutAssessmentData(tryoutId);
+          if (updatedTo) await sdb.syncTryout(updatedTo);
+        } catch (err) {
+          console.warn('[DB] clearTryoutAssessmentData cloud error:', err);
+        } finally {
+          this.isPushingCloud = false;
+          this.pendingScoreTryoutIds.delete(tryoutId);
+        }
+      })();
+    }
+  }
+
+  /**
+   * Menghapus seluruh data penilaian lama untuk slot mapel di dalam paket ujian
+   * saat link spreadsheet diganti atau dihapus.
+   */
+  public clearPackageSubjectAssessmentData(packageId: string, subjectId: string, currentUser?: any, reason = 'Perubahan link spreadsheet'): void {
+    const matchingTryouts = (this.state.tryouts || []).filter(
+      t => t.packageId === packageId && t.subjectId === subjectId
+    );
+    matchingTryouts.forEach(t => {
+      this.clearTryoutAssessmentData(t.id, currentUser, reason);
+    });
   }
   public updateTryoutStatus(id: string, status: TryoutStatus, currentUser: any) {
     this.assertAdminOrTeacher(currentUser, 'UPDATE_TRYOUT_STATUS');
@@ -4421,7 +4663,8 @@ export class DatabaseService {
     newResponses: Response[],
     newAnswers: Answer[],
     newScores: Score[],
-    currentUser: any
+    currentUser: any,
+    options?: { pruneMissingStudents?: boolean; activeStudentIds?: string[] }
   ) {
     const studentTryoutKeys = new Set(newResponses.map(r => `${r.studentId}___${r.tryoutId}`));
     const existingResponsesToDrop = this.state.responses.filter(r =>
@@ -4432,36 +4675,56 @@ export class DatabaseService {
       ...newResponses.map(r => r.id),
     ]);
 
+    const activeStudentIdSet = options?.pruneMissingStudents
+      ? new Set(options.activeStudentIds || newResponses.map(r => r.studentId))
+      : null;
+
     this.state.responses = [
-      ...this.state.responses.filter(r => !droppedResponseIds.has(r.id)),
+      ...this.state.responses.filter(r => {
+        if (droppedResponseIds.has(r.id)) return false;
+        if (activeStudentIdSet && r.tryoutId === tryoutId && !activeStudentIdSet.has(r.studentId)) return false;
+        return true;
+      }),
       ...newResponses,
     ];
 
     const scoreIdsToRemove = new Set(newScores.map(s => s.id));
     this.state.scores = [
-      ...this.state.scores.filter(
-        s => !studentTryoutKeys.has(`${s.studentId}___${s.tryoutId}`) && !scoreIdsToRemove.has(s.id)
-      ),
+      ...this.state.scores.filter(s => {
+        if (studentTryoutKeys.has(`${s.studentId}___${s.tryoutId}`) || scoreIdsToRemove.has(s.id)) return false;
+        if (activeStudentIdSet && s.tryoutId === tryoutId && !activeStudentIdSet.has(s.studentId)) return false;
+        return true;
+      }),
       ...newScores,
     ];
 
     this.state.answers = [
-      ...this.state.answers.filter(
-        a =>
-          !studentTryoutKeys.has(`${a.studentId}___${a.tryoutId}`) &&
-          !droppedResponseIds.has(a.responseId) &&
-          !newResponses.some(r => r.id === a.responseId)
-      ),
+      ...this.state.answers.filter(a => {
+        if (
+          studentTryoutKeys.has(`${a.studentId}___${a.tryoutId}`) ||
+          droppedResponseIds.has(a.responseId) ||
+          newResponses.some(r => r.id === a.responseId)
+        ) {
+          return false;
+        }
+        if (activeStudentIdSet && a.tryoutId === tryoutId && !activeStudentIdSet.has(a.studentId)) return false;
+        return true;
+      }),
       ...newAnswers,
     ];
 
+    this.clearCachedLiveMonitoringPayload();
     this.persistState();
     this.rebuildIndexes();
     this.notifyListeners();
     if (this.supabaseSyncEnabled) {
+      this.pendingScoreTryoutIds.add(tryoutId);
       (async () => {
         this.isPushingCloud = true;
         try {
+          if (activeStudentIdSet) {
+            await sdb.pruneTryoutStudentsNotIn(tryoutId, Array.from(activeStudentIdSet));
+          }
           await sdb.syncResponsesAndScores(tryoutId, newResponses, newScores);
           if (newAnswers && newAnswers.length > 0) {
             // Pastikan seluruh butir soal yang direferensikan sudah tersimpan di Supabase dan ID-nya selaras
@@ -4492,6 +4755,7 @@ export class DatabaseService {
           console.warn('[DB] saveImportedResponsesAndScores sync error:', err);
         } finally {
           this.isPushingCloud = false;
+          this.pendingScoreTryoutIds.delete(tryoutId);
         }
       })();
     }

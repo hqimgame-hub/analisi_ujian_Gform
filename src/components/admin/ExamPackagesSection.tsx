@@ -349,6 +349,15 @@ export const ExamPackagesSection: React.FC<ExamPackagesSectionProps> = ({
 
     const cleanSheet = editingSubjectItem.sheetUrl.trim();
     const cleanForm = editingSubjectItem.formUrl.trim();
+    const pkg = packages.find(p => p.id === editingSubjectItem.pkgId);
+    const prevSubItem = pkg?.subjects.find(s => s.subjectId === editingSubjectItem.subjectId);
+    const existingTryouts = dbService.getTryouts() || [];
+    const matchTryout = pkg
+      ? existingTryouts.find(t => t.packageId === pkg.id && t.subjectId === editingSubjectItem.subjectId)
+      : undefined;
+
+    const prevSheetUrl = (prevSubItem?.googleSheetUrl || matchTryout?.googleSheetUrl || '').trim();
+    const isSheetChanged = prevSheetUrl !== cleanSheet;
 
     dbService.updateExamPackageSubject(
       editingSubjectItem.pkgId,
@@ -361,13 +370,18 @@ export const ExamPackagesSection: React.FC<ExamPackagesSectionProps> = ({
       currentUser
     );
 
-    // Sinkronkan atau buat Tryout pendukung dengan packageId terkait agar tersambung ke Analisis SAT/SAS
-    const pkg = packages.find(p => p.id === editingSubjectItem.pkgId);
-    if (pkg && cleanSheet) {
-      const existingTryouts = dbService.getTryouts() || [];
-      const matchTryout = existingTryouts.find(
-        t => t.packageId === pkg.id && t.subjectId === editingSubjectItem.subjectId
+    // Jika link spreadsheet diganti atau dihapus, bersihkan seluruh data respon/nilai lama agar data baru mulai kosong/bersih
+    if (pkg && isSheetChanged) {
+      dbService.clearPackageSubjectAssessmentData(
+        pkg.id,
+        editingSubjectItem.subjectId,
+        currentUser,
+        cleanSheet ? 'Mengganti link spreadsheet dari Paket Ujian' : 'Menghapus link spreadsheet dari Paket Ujian'
       );
+    }
+
+    // Sinkronkan atau buat Tryout pendukung dengan packageId terkait agar tersambung ke Analisis SAT/SAS
+    if (pkg && (cleanSheet || matchTryout)) {
       const targetClassIds = pkg.targetClassIds || [];
       const subj = subjects.find(s => s.id === editingSubjectItem.subjectId);
 
@@ -377,13 +391,14 @@ export const ExamPackagesSection: React.FC<ExamPackagesSectionProps> = ({
           {
             googleSheetUrl: cleanSheet || undefined,
             googleFormUrl: cleanForm || undefined,
+            ...(isSheetChanged ? { selectedQuestionColumns: undefined, answerKey: undefined, duplicateSubmissions: undefined } : {}),
             title: `${pkg.title} - ${editingSubjectItem.subjectName}`,
             assessmentType: pkg.assessmentType,
             targetClassIds: targetClassIds.length > 0 ? targetClassIds : undefined,
           },
           currentUser
         );
-      } else {
+      } else if (cleanSheet) {
         const newTo: Tryout = {
           id: generateUuid(),
           code: `${pkg.code}-${editingSubjectItem.subjectId.slice(-4).toUpperCase()}`,
@@ -412,7 +427,11 @@ export const ExamPackagesSection: React.FC<ExamPackagesSectionProps> = ({
       }
     }
 
-    onShowToast(`Link spreadsheet untuk ${editingSubjectItem.subjectName} berhasil disimpan.`);
+    onShowToast(
+      isSheetChanged
+        ? `Link spreadsheet untuk ${editingSubjectItem.subjectName} diperbarui dan data respon lama telah dikosongkan.`
+        : `Link spreadsheet untuk ${editingSubjectItem.subjectName} berhasil disimpan.`
+    );
     setEditingSubjectItem(null);
     refreshData();
   };
