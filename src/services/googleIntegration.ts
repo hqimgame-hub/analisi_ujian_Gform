@@ -131,10 +131,10 @@ export class GoogleIntegrationService {
         `https://docs.google.com/spreadsheets/d/e/${sheetId}/pub?output=tsv${gid ? `&gid=${gid}` : ''}`
       );
     } else {
-      // Endpoint 1: Google Visualization API (standar, mendukung CORS Origin browser)
-      candidateUrls.push(`https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:csv${gid ? `&gid=${gid}` : ''}`);
-      // Endpoint 2: Direct Export endpoint Google Docs
+      // Endpoint 1: Direct Export endpoint Google Docs (CSV mentah penuh tanpa heuristik gviz yang dapat menggabungkan baris atas ke header)
       candidateUrls.push(`https://docs.google.com/spreadsheets/d/${sheetId}/export?format=csv&id=${sheetId}${gid ? `&gid=${gid}` : ''}`);
+      // Endpoint 2: Google Visualization API dengan headers=1 eksplisit (failover CORS bila redirect export diblokir)
+      candidateUrls.push(`https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:csv&headers=1${gid ? `&gid=${gid}` : ''}`);
       // Endpoint 3: Web Publish fallback
       candidateUrls.push(`https://docs.google.com/spreadsheets/d/${sheetId}/pub?output=csv${gid ? `&gid=${gid}` : ''}`);
     }
@@ -3238,7 +3238,7 @@ export class GoogleIntegrationService {
   public static async fetchLiveSheetMonitoringSnapshot(
     sheetUrls: string[],
     dbStudents: Student[],
-    _allClasses: ClassRoom[] = [],
+    allClasses: ClassRoom[] = [],
     maxScore = 100
   ): Promise<{
     fetchedAt: string;
@@ -3249,12 +3249,14 @@ export class GoogleIntegrationService {
     unmatchedRowsCount: number;
     unmatchedSamples: string[];
     duplicateRowsCount: number;
+    duplicateSamples: string[];
     answerKeyRowCount: number;
   }> {
     const cleanUrls = Array.from(new Set((sheetUrls || []).map(u => (u || '').trim()).filter(Boolean)));
     const matchedByStudentId = new Map<string, { score?: number; submittedAt?: string }>();
     const sheetStatuses: Array<{ url: string; ok: boolean; error?: string; rowCount: number }> = [];
     const unmatchedSamples: string[] = [];
+    const duplicateSamples: string[] = [];
 
     let totalSheetStudentRows = 0;
     let unmatchedRowsCount = 0;
@@ -3263,6 +3265,10 @@ export class GoogleIntegrationService {
     const seenMatchedStudentIds = new Set<string>();
 
     const nonKeyStudents = (dbStudents || []).filter(s => !s.isAnswerKeyAccount);
+    const classNameById = new Map<string, string>();
+    (allClasses || []).forEach(c => {
+      classNameById.set(c.id, (c.name || '').trim().toLowerCase());
+    });
 
     for (const url of cleanUrls) {
       try {
@@ -3278,23 +3284,67 @@ export class GoogleIntegrationService {
         const nisnCol = this.autoDetectNisnColumn(headers, rows, dbStudents);
         const nameCol = this.autoDetectNameColumn(headers);
         const scoreCol = this.autoDetectScoreColumn(headers);
+        const classCol = headers.find(h => {
+          const l = h.toLowerCase().trim();
+          return l === 'kelas' || l === 'rombel' || l.startsWith('kelas ') || l.includes('nama kelas') || l.includes('pilih kelas');
+        }) || '';
         const timestampCol = headers.find(h => {
           const l = h.toLowerCase().trim();
           return l.includes('timestamp') || l === 'waktu' || l.startsWith('waktu pengiriman') || l === 'tanggal' || l === 'date';
         }) || '';
 
-        const extractVal = (row: Record<string, string>, primaryCol: string, keywords: string[], requireDigit = false): string => {
-          const primary = (primaryCol ? row[primaryCol] : '')?.trim() || '';
-          if (primary && (!requireDigit || /\d/.test(primary))) return primary;
+        const extractRowNisnLive = (row: Record<string, string>): string => {
+          const primary = (nisnCol ? row[nisnCol] : '')?.trim() || '';
+          if (primary && /\d/.test(primary)) return primary;
           for (const [k, v] of Object.entries(row)) {
             if (!v || !String(v).trim()) continue;
             const lk = k.toLowerCase();
-            if (keywords.some(kw => lk === kw || lk.includes(kw))) {
-              const clean = String(v).trim();
-              if (!requireDigit || /\d/.test(clean)) return clean;
+            if (lk === 'nisn' || lk.includes('nisn') || lk.includes('no. peserta') || lk.includes('nomor peserta') || lk.includes('nomor induk') || lk.includes('no induk')) {
+              if (/\d/.test(String(v))) return String(v).trim();
+            }
+          }
+          // Fallback: siswa keliru mengisi angka NISN (8-12 digit) di kolom lain (misal kolom Nama)
+          for (const [, v] of Object.entries(row)) {
+            if (!v || !String(v).trim()) continue;
+            const cleanVal = String(v).trim().replace(/^['"`=\s]+|['"`\s]+$/g, '');
+            const digits = cleanVal.replace(/\D/g, '');
+            if (digits.length >= 8 && digits.length <= 12 && /^\d+$/.test(cleanVal)) {
+              return cleanVal;
             }
           }
           return primary;
+        };
+
+        const extractRowNameLive = (row: Record<string, string>): string => {
+          const primary = (nameCol ? row[nameCol] : '')?.trim() || '';
+          const isDigitsOnly = /^\d+$/.test(primary.replace(/^['"`=\s]+|['"`\s]+$/g, ''));
+          if (primary && !isDigitsOnly) return primary;
+          for (const [k, v] of Object.entries(row)) {
+            if (!v || !String(v).trim()) continue;
+            const lk = k.toLowerCase();
+            if (
+              (lk === 'nama' || lk.includes('nama lengkap') || lk.includes('nama siswa') || lk.includes('nama peserta') || lk.includes('pilih nama')) &&
+              !lk.includes('sekolah') && !lk.includes('guru') && !lk.includes('wali') && !lk.includes('ortu')
+            ) {
+              const clean = String(v).trim();
+              if (!/^\d+$/.test(clean.replace(/^['"`=\s]+|['"`\s]+$/g, ''))) {
+                return clean;
+              }
+            }
+          }
+          return isDigitsOnly ? '' : primary;
+        };
+
+        const extractRowClassLive = (row: Record<string, string>): string => {
+          if (classCol && row[classCol]) return String(row[classCol]).trim();
+          for (const [k, v] of Object.entries(row)) {
+            if (!v || !String(v).trim()) continue;
+            const lk = k.toLowerCase();
+            if (lk === 'kelas' || lk === 'rombel' || lk.includes('kelas') || lk.includes('rombel')) {
+              return String(v).trim();
+            }
+          }
+          return '';
         };
 
         let sheetStudentRowCount = 0;
@@ -3305,8 +3355,9 @@ export class GoogleIntegrationService {
             continue;
           }
 
-          const rawNisn = extractVal(row, nisnCol, ['nisn', 'no. peserta', 'nomor peserta', 'nomor induk', 'no induk'], true);
-          const rawName = extractVal(row, nameCol, ['nama lengkap', 'nama siswa', 'nama peserta', 'nama']);
+          const rawNisn = extractRowNisnLive(row);
+          const rawName = extractRowNameLive(row);
+          const rawClass = extractRowClassLive(row);
 
           if (/kunci|answer\s*key|master\s*key/i.test(rawName) || /kunci|answer\s*key|master\s*key/i.test(rawNisn) || rawNisn === '0000000000' || rawNisn === '9999999999') {
             answerKeyRowCount++;
@@ -3329,7 +3380,7 @@ export class GoogleIntegrationService {
           sheetStudentRowCount++;
           totalSheetStudentRows++;
 
-          // Cocokkan ke siswa DB (NISN -> NIS -> Email -> Nama)
+          // Cocokkan ke siswa DB (NISN -> NIS -> Email -> Nama + Disambiguasi Kelas -> Kelas + No. Absen)
           let matchedStudent: Student | undefined =
             nonKeyStudents.find(s => this.isNisnMatching(rawNisn, s.nisn)) ||
             (cleanNisn ? nonKeyStudents.find(s => this.isNisnMatching(cleanNisn, s.nisn)) : undefined);
@@ -3353,13 +3404,39 @@ export class GoogleIntegrationService {
             });
             if (nameMatches.length === 1) {
               matchedStudent = nameMatches[0];
+            } else if (nameMatches.length > 1 && rawClass) {
+              const normCls = rawClass.toLowerCase().replace(/\s+/g, '');
+              const classMatch = nameMatches.find(s => {
+                const cName = (classNameById.get(s.classId) || s.classId || '').replace(/\s+/g, '');
+                return cName === normCls || cName.includes(normCls) || normCls.includes(cName);
+              });
+              if (classMatch) matchedStudent = classMatch;
+            }
+          }
+
+          if (!matchedStudent && rawClass) {
+            const absenVal = (row['No. Absen :'] || row['No. Absen'] || row['No Absen'] || row['Absen'] || '').trim();
+            const absenNum = parseInt(absenVal, 10);
+            if (!isNaN(absenNum) && absenNum > 0) {
+              const normCls = rawClass.toLowerCase().replace(/\s+/g, '');
+              const classStudents = nonKeyStudents
+                .filter(s => {
+                  const cName = (classNameById.get(s.classId) || s.classId || '').replace(/\s+/g, '');
+                  return cName === normCls || cName.includes(normCls) || normCls.includes(cName);
+                })
+                .sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+              if (classStudents[absenNum - 1]) {
+                matchedStudent = classStudents[absenNum - 1];
+              }
             }
           }
 
           if (!matchedStudent) {
             unmatchedRowsCount++;
-            if (unmatchedSamples.length < 5) {
-              const label = [rawName || 'Tanpa Nama', rawNisn ? `NISN: ${rawNisn}` : 'NISN kosong'].join(' · ');
+            if (unmatchedSamples.length < 20) {
+              const label = [rawName || 'Tanpa Nama', rawClass ? `Kls ${rawClass}` : '', rawNisn ? `NISN: ${rawNisn}` : 'NISN kosong']
+                .filter(Boolean)
+                .join(' · ');
               unmatchedSamples.push(label);
             }
             continue;
@@ -3367,6 +3444,9 @@ export class GoogleIntegrationService {
 
           if (seenMatchedStudentIds.has(matchedStudent.id)) {
             duplicateRowsCount++;
+            if (duplicateSamples.length < 20) {
+              duplicateSamples.push(`${matchedStudent.name} (${matchedStudent.nisn})`);
+            }
           } else {
             seenMatchedStudentIds.add(matchedStudent.id);
           }
@@ -3418,6 +3498,7 @@ export class GoogleIntegrationService {
       unmatchedRowsCount,
       unmatchedSamples,
       duplicateRowsCount,
+      duplicateSamples,
       answerKeyRowCount,
     };
   }

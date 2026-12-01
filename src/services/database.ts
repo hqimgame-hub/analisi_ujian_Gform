@@ -2394,7 +2394,8 @@ export class DatabaseService {
       subject: Subject;
       tryoutIds: string[];
       googleSheetUrls: string[];
-      enrolledStudentIdsSet: Set<string> | null;
+      accumulatedStudentIds: Set<string>;
+      hasAnyCustomEnrollment: boolean;
       passingGrade: number;
     }>();
 
@@ -2511,20 +2512,15 @@ export class DatabaseService {
                 sheetUrlSet.forEach(u => {
                   if (!existing.googleSheetUrls.includes(u)) existing.googleSheetUrls.push(u);
                 });
-                if (hasCustomEnrollment || existing.enrolledStudentIdsSet !== null) {
-                  if (existing.enrolledStudentIdsSet === null) {
-                    // Paket sebelumnya memakai semua siswa di rombel paket sebelumnya, gabungkan dengan peserta selektif paket ini
-                    existing.enrolledStudentIdsSet = new Set<string>(pkgSubStudentIds);
-                  } else {
-                    pkgSubStudentIds.forEach(id => existing.enrolledStudentIdsSet!.add(id));
-                  }
-                }
+                pkgSubStudentIds.forEach(id => existing.accumulatedStudentIds.add(id));
+                if (hasCustomEnrollment) existing.hasAnyCustomEnrollment = true;
               } else {
                 subjectItemsMap.set(sub.id, {
                   subject: sub,
                   tryoutIds,
                   googleSheetUrls: Array.from(sheetUrlSet),
-                  enrolledStudentIdsSet: hasCustomEnrollment ? new Set<string>(pkgSubStudentIds) : null,
+                  accumulatedStudentIds: new Set<string>(pkgSubStudentIds),
+                  hasAnyCustomEnrollment: hasCustomEnrollment,
                   passingGrade: ps.passingGrade || sub.passingGrade || 75
                 });
               }
@@ -2568,7 +2564,8 @@ export class DatabaseService {
               subject: sub,
               tryoutIds: [t.id],
               googleSheetUrls: t.googleSheetUrl?.trim() ? [t.googleSheetUrl.trim()] : [],
-              enrolledStudentIdsSet: null,
+              accumulatedStudentIds: new Set<string>(),
+              hasAnyCustomEnrollment: false,
               passingGrade: t.scoringConfig?.passingGrade || sub.passingGrade || 75
             });
           }
@@ -2582,7 +2579,8 @@ export class DatabaseService {
           subject: sub,
           tryoutIds: [],
           googleSheetUrls: [],
-          enrolledStudentIdsSet: null,
+          accumulatedStudentIds: new Set<string>(),
+          hasAnyCustomEnrollment: false,
           passingGrade: sub.passingGrade || 75
         });
       });
@@ -2601,14 +2599,14 @@ export class DatabaseService {
       eligibleStudents = allStudents.filter(s => filteredClassIds.has(s.classId));
     }
 
-    const getEligibleForSubject = (enrolledSet: Set<string> | null): Student[] => {
-      if (!enrolledSet) return eligibleStudents;
-      return eligibleStudents.filter(st => enrolledSet.has(st.id));
+    const getEligibleForSubject = (hasCustom: boolean, accSet: Set<string>): Student[] => {
+      if (!hasCustom) return eligibleStudents;
+      return eligibleStudents.filter(st => accSet.has(st.id));
     };
 
     const subjectList: MonitoringSubjectItem[] = [];
-    subjectItemsMap.forEach(({ subject, tryoutIds, googleSheetUrls, enrolledStudentIdsSet, passingGrade }, subId) => {
-      const subEligibleStudents = getEligibleForSubject(enrolledStudentIdsSet);
+    subjectItemsMap.forEach(({ subject, tryoutIds, googleSheetUrls, hasAnyCustomEnrollment, accumulatedStudentIds, passingGrade }, subId) => {
+      const subEligibleStudents = getEligibleForSubject(hasAnyCustomEnrollment, accumulatedStudentIds);
       let submittedCount = 0;
       if (tryoutIds.length > 0) {
         const submittedStudentIds = new Set<string>();
@@ -2640,7 +2638,9 @@ export class DatabaseService {
       : (subjectList[0]?.id || '');
     const activeSubjectInfo = activeSubjectId ? subjectItemsMap.get(activeSubjectId) : undefined;
     const activeSubjectItem = subjectList.find(s => s.id === activeSubjectId);
-    const activeEligibleStudents = getEligibleForSubject(activeSubjectInfo?.enrolledStudentIdsSet || null);
+    const activeEligibleStudents = activeSubjectInfo
+      ? getEligibleForSubject(activeSubjectInfo.hasAnyCustomEnrollment, activeSubjectInfo.accumulatedStudentIds)
+      : eligibleStudents;
 
     const activeTryoutIds = activeSubjectInfo?.tryoutIds || [];
     const activePassingGrade = activeSubjectInfo?.passingGrade || 75;

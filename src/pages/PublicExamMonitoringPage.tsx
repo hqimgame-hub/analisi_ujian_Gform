@@ -29,6 +29,7 @@ interface LiveSheetSubjectState {
   unmatchedRowsCount: number;
   unmatchedSamples: string[];
   duplicateRowsCount: number;
+  duplicateSamples: string[];
   answerKeyRowCount: number;
 }
 
@@ -55,6 +56,7 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
   const [isFetchingLiveSheet, setIsFetchingLiveSheet] = useState(false);
   const [lastCloudSyncAt, setLastCloudSyncAt] = useState<string>('');
   const [liveSheetBySubject, setLiveSheetBySubject] = useState<Record<string, LiveSheetSubjectState>>({});
+  const [showSheetDiagnostics, setShowSheetDiagnostics] = useState(false);
   const selectedSubjectIdRef = useRef<string>(selectedSubjectId);
   const syncInFlightRef = useRef<boolean>(false);
 
@@ -136,6 +138,7 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
         unmatchedRowsCount: res.unmatchedRowsCount,
         unmatchedSamples: res.unmatchedSamples,
         duplicateRowsCount: res.duplicateRowsCount,
+        duplicateSamples: res.duplicateSamples,
         answerKeyRowCount: res.answerKeyRowCount,
       },
     }));
@@ -274,6 +277,21 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
         submittedAt: undefined,
         score: undefined,
       };
+    });
+  }, [payload.students, useActiveLive, activeLiveState]);
+
+  const outsideTargetMatched = useMemo<string[]>(() => {
+    if (!useActiveLive || !activeLiveState) return [];
+    const targetIds = new Set((payload.students || []).map(s => s.studentId));
+    const matchedIdsOutside = Object.keys(activeLiveState.matchedByStudentId).filter(id => !targetIds.has(id));
+    if (matchedIdsOutside.length === 0) return [];
+    const studentById = new Map(dbService.getStudents().map(s => [s.id, s]));
+    const classNameById = new Map(dbService.getClasses().map(c => [c.id, c.name]));
+    return matchedIdsOutside.map(id => {
+      const st = studentById.get(id);
+      if (!st) return id;
+      const clsName = classNameById.get(st.classId) || '';
+      return clsName ? `${st.name} (${clsName})` : st.name;
     });
   }, [payload.students, useActiveLive, activeLiveState]);
 
@@ -774,57 +792,118 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
 
           {/* Live Google Spreadsheet & Cloud Status Diagnostics Strip */}
           {!isInitialLoading && activeSubjectObj && (
-            <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px]">
-              {isFetchingLiveSheet ? (
-                <div className="flex items-center gap-2 text-indigo-600 dark:text-indigo-400 font-medium">
-                  <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
-                  <span>Menarik data langsung dari Google Spreadsheet ({activeSubjectObj.name})...</span>
-                </div>
-              ) : useActiveLive && activeLiveState ? (
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                  <span className="inline-flex items-center gap-1.5 text-emerald-700 dark:text-emerald-400 font-semibold">
-                    <Wifi className="w-3.5 h-3.5 shrink-0" />
-                    <span>Live Sheet Terhubung · Terakhir cek {activeLiveState.fetchedAt}</span>
-                  </span>
-                  <span className="text-slate-500 dark:text-slate-400">
-                    Sheet: <strong>{activeLiveState.totalSheetStudentRows}</strong> baris siswa ({activeLiveState.matchedUniqueStudents} cocok DB
-                    {activeLiveState.duplicateRowsCount > 0 ? `, ${activeLiveState.duplicateRowsCount} submisi ganda` : ''})
-                  </span>
-                  {activeLiveState.unmatchedRowsCount > 0 && (
-                    <span
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800 font-semibold"
-                      title={activeLiveState.unmatchedSamples.join(' | ')}
-                    >
-                      <AlertTriangle className="w-3 h-3 shrink-0" />
-                      <span>
-                        {activeLiveState.unmatchedRowsCount} baris di Sheet belum cocok dengan data siswa (cek NISN/Nama
-                        {activeLiveState.unmatchedSamples.length > 0 ? `: ${activeLiveState.unmatchedSamples[0]}` : ''})
-                      </span>
+            <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-2 text-[11px]">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                {isFetchingLiveSheet ? (
+                  <div className="flex items-center gap-2 text-indigo-600 dark:text-indigo-400 font-medium">
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+                    <span>Menarik data langsung dari Google Spreadsheet ({activeSubjectObj.name})...</span>
+                  </div>
+                ) : useActiveLive && activeLiveState ? (
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+                    <span className="inline-flex items-center gap-1.5 text-emerald-700 dark:text-emerald-400 font-semibold">
+                      <Wifi className="w-3.5 h-3.5 shrink-0" />
+                      <span>Live Sheet Terhubung · Terakhir cek {activeLiveState.fetchedAt}</span>
                     </span>
-                  )}
-                </div>
-              ) : activeLiveState && !activeLiveState.allSheetsOk ? (
-                <div className="flex items-center gap-1.5 text-amber-700 dark:text-amber-300 font-medium">
-                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                  <span>
-                    Tidak dapat membaca Google Sheet langsung ({activeLiveState.firstError?.split('\n')[0] || 'Akses Dibatasi'}). Menampilkan data terakhir dari Cloud
-                    {lastCloudSyncAt ? ` (${lastCloudSyncAt})` : ''}.
-                  </span>
-                </div>
-              ) : activeSubjectUrls.length === 0 ? (
-                <div className="flex items-center gap-1.5 text-slate-500 dark:text-slate-400">
-                  <FileSpreadsheet className="w-3.5 h-3.5 shrink-0" />
-                  <span>
-                    Link Google Spreadsheet belum ditautkan pada mapel ini — menampilkan data dari Cloud
-                    {lastCloudSyncAt ? ` (${lastCloudSyncAt})` : ''}.
-                  </span>
-                </div>
-              ) : null}
+                    <span className="text-slate-500 dark:text-slate-400">
+                      Sheet: <strong>{activeLiveState.totalSheetStudentRows}</strong> baris siswa ({activeLiveState.matchedUniqueStudents} cocok DB
+                      {outsideTargetMatched.length > 0 ? `, ${outsideTargetMatched.length} di luar rombel target` : ''}
+                      {activeLiveState.duplicateRowsCount > 0 ? `, ${activeLiveState.duplicateRowsCount} submisi ganda` : ''})
+                    </span>
+                    {(activeLiveState.unmatchedRowsCount > 0 || activeLiveState.duplicateRowsCount > 0 || outsideTargetMatched.length > 0 || activeLiveState.answerKeyRowCount > 0) && (
+                      <button
+                        type="button"
+                        onClick={() => setShowSheetDiagnostics(prev => !prev)}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800 font-semibold hover:bg-amber-100 dark:hover:bg-amber-900/60 transition-colors"
+                      >
+                        <AlertTriangle className="w-3 h-3 shrink-0" />
+                        <span>
+                          Detail Selisih (
+                          {activeLiveState.unmatchedRowsCount + activeLiveState.duplicateRowsCount + outsideTargetMatched.length + activeLiveState.answerKeyRowCount}
+                          )
+                        </span>
+                        <ChevronDown className={`w-3 h-3 transition-transform ${showSheetDiagnostics ? 'rotate-180' : ''}`} />
+                      </button>
+                    )}
+                  </div>
+                ) : activeLiveState && !activeLiveState.allSheetsOk ? (
+                  <div className="flex items-center gap-1.5 text-amber-700 dark:text-amber-300 font-medium">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      Tidak dapat membaca Google Sheet langsung ({activeLiveState.firstError?.split('\n')[0] || 'Akses Dibatasi'}). Menampilkan data terakhir dari Cloud
+                      {lastCloudSyncAt ? ` (${lastCloudSyncAt})` : ''}.
+                    </span>
+                  </div>
+                ) : activeSubjectUrls.length === 0 ? (
+                  <div className="flex items-center gap-1.5 text-slate-500 dark:text-slate-400">
+                    <FileSpreadsheet className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      Link Google Spreadsheet belum ditautkan pada mapel ini — menampilkan data dari Cloud
+                      {lastCloudSyncAt ? ` (${lastCloudSyncAt})` : ''}.
+                    </span>
+                  </div>
+                ) : null}
 
-              {lastCloudSyncAt && (
-                <span className="text-[10px] text-slate-400 dark:text-slate-500 font-mono shrink-0">
-                  Cloud Sync: {lastCloudSyncAt}
-                </span>
+                {lastCloudSyncAt && (
+                  <span className="text-[10px] text-slate-400 dark:text-slate-500 font-mono shrink-0">
+                    Cloud Sync: {lastCloudSyncAt}
+                  </span>
+                )}
+              </div>
+
+              {showSheetDiagnostics && useActiveLive && activeLiveState && (
+                <div className="rounded-xl border border-amber-200 dark:border-amber-800/70 bg-amber-50/70 dark:bg-amber-950/30 p-3 space-y-2 text-[11px] text-slate-700 dark:text-slate-200">
+                  <div className="flex flex-wrap items-center justify-between gap-2 font-semibold text-amber-900 dark:text-amber-200">
+                    <span>Rincian Perbandingan Google Sheet vs Daftar Pantauan</span>
+                    <span className="font-mono text-[10px] font-normal">
+                      {activeLiveState.totalSheetStudentRows} baris siswa Sheet → {effectiveOverallSummary.submittedCount} tampil di pantauan
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                    {activeLiveState.unmatchedRowsCount > 0 && (
+                      <div className="rounded-lg bg-white/80 dark:bg-slate-900/70 border border-amber-200/70 dark:border-amber-800/50 p-2">
+                        <div className="font-semibold text-rose-700 dark:text-rose-300">
+                          {activeLiveState.unmatchedRowsCount} baris belum cocok dengan database siswa (cek NISN/Nama/Kelas)
+                        </div>
+                        {activeLiveState.unmatchedSamples.length > 0 && (
+                          <div className="mt-1 text-[10px] text-slate-600 dark:text-slate-400 break-words">
+                            {activeLiveState.unmatchedSamples.join(' • ')}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    {activeLiveState.duplicateRowsCount > 0 && (
+                      <div className="rounded-lg bg-white/80 dark:bg-slate-900/70 border border-amber-200/70 dark:border-amber-800/50 p-2">
+                        <div className="font-semibold text-amber-800 dark:text-amber-300">
+                          {activeLiveState.duplicateRowsCount} baris submisi ganda (1 siswa mengisi form lebih dari 1 kali)
+                        </div>
+                        {activeLiveState.duplicateSamples.length > 0 && (
+                          <div className="mt-1 text-[10px] text-slate-600 dark:text-slate-400 break-words">
+                            {activeLiveState.duplicateSamples.join(' • ')}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    {outsideTargetMatched.length > 0 && (
+                      <div className="rounded-lg bg-white/80 dark:bg-slate-900/70 border border-amber-200/70 dark:border-amber-800/50 p-2">
+                        <div className="font-semibold text-indigo-700 dark:text-indigo-300">
+                          {outsideTargetMatched.length} siswa cocok DB, tetapi kelasnya tidak termasuk target paket ujian ini
+                        </div>
+                        <div className="mt-1 text-[10px] text-slate-600 dark:text-slate-400 break-words">
+                          {outsideTargetMatched.slice(0, 20).join(' • ')}
+                          {outsideTargetMatched.length > 20 ? ` (+${outsideTargetMatched.length - 20} lainnya)` : ''}
+                        </div>
+                      </div>
+                    )}
+                    {activeLiveState.answerKeyRowCount > 0 && (
+                      <div className="rounded-lg bg-white/80 dark:bg-slate-900/70 border border-amber-200/70 dark:border-amber-800/50 p-2">
+                        <div className="font-semibold text-slate-700 dark:text-slate-300">
+                          {activeLiveState.answerKeyRowCount} baris terdeteksi sebagai Kunci Jawaban (KUNCI) dan tidak dihitung sebagai siswa
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
               )}
             </div>
           )}
