@@ -1697,10 +1697,7 @@ export class GoogleIntegrationService {
     // Auto-detect Timestamp column
     const timestampHeader =
       customOverrides?.timestampColumn ||
-      headers.find(h => {
-        const lower = h.toLowerCase().trim();
-        return lower.includes('timestamp') || lower.includes('waktu') || lower.includes('tanggal');
-      });
+      this.autoDetectTimestampColumn(headers);
 
     // Ambil kolom-kolom murni pertanyaan (Bagian 2 Google Form atau Kolom Pilihan Guru yang telah direkonsiliasi)
     const questionHeaders = this.reconcileSelectedColumns(selectedColumns, headers);
@@ -2088,14 +2085,17 @@ export class GoogleIntegrationService {
       dbService.updateTryout(tryout.id, { answerKey: answerKeyArr }, null);
     }
 
-    // Group student rows by student to detect duplicates and keep the LAST submitted row
+    // Group student rows by student to detect duplicates and keep the LATEST submission (prioritizing Timestamp, falling back to bottom row)
+    const effectiveTimestampCol = mappingConfig.timestampColumn || this.autoDetectTimestampColumn(headersList);
+    const sheetDayFirstHint = this.detectSheetDayFirst(studentRows, effectiveTimestampCol);
+
     interface StudentSubmissionTracker {
       nisn: string;
       cleanNisn: string;
       rawName: string;
       rawClass?: string;
       matchedStudent?: Student;
-      rowIndices: number[];
+      rowEntries: Array<{ index: number; tsMs?: number }>;
     }
 
     const studentTrackers = new Map<string, StudentSubmissionTracker>();
@@ -2119,9 +2119,10 @@ export class GoogleIntegrationService {
         ? `STUDENT_${matchedStudent.id}`
         : (cleanNisn ? `NISN_${cleanNisn}` : (rawNisn ? `RAW_${rawNisn}` : `ROW_${index}`));
 
+      const tsMs = this.extractRowTimestampMs(row, effectiveTimestampCol, sheetDayFirstHint);
       const existing = studentTrackers.get(dedupKey);
       if (existing) {
-        existing.rowIndices.push(index);
+        existing.rowEntries.push({ index, tsMs });
         if (rawName && !existing.rawName) existing.rawName = rawName;
         if (rawClass && !existing.rawClass) existing.rawClass = rawClass;
         if (matchedStudent && !existing.matchedStudent) existing.matchedStudent = matchedStudent;
@@ -2132,7 +2133,7 @@ export class GoogleIntegrationService {
           rawName,
           rawClass,
           matchedStudent,
-          rowIndices: [index],
+          rowEntries: [{ index, tsMs }],
         });
       }
     });
@@ -2141,17 +2142,25 @@ export class GoogleIntegrationService {
     const duplicateSubmissions: DuplicateSubmissionInfo[] = [];
 
     studentTrackers.forEach(tracker => {
-      if (tracker.rowIndices.length > 1) {
-        const lastIdx = tracker.rowIndices[tracker.rowIndices.length - 1];
-        const earlierIndices = tracker.rowIndices.slice(0, -1);
-        const lastRowNumber = lastIdx + 1;
+      if (tracker.rowEntries.length > 1) {
+        let bestEntry = tracker.rowEntries[0];
+        for (let k = 1; k < tracker.rowEntries.length; k++) {
+          const candidate = tracker.rowEntries[k];
+          if (this.isRowNewerByTimestamp(candidate.tsMs, candidate.index, bestEntry.tsMs, bestEntry.index)) {
+            bestEntry = candidate;
+          }
+        }
+        const earlierIndices = tracker.rowEntries
+          .filter(e => e.index !== bestEntry.index)
+          .map(e => e.index);
+        const lastRowNumber = bestEntry.index + 1;
         const skippedRowNumbers = earlierIndices.map(i => i + 1);
 
         const dupInfo: DuplicateSubmissionInfo = {
           nisn: tracker.nisn || '-',
           studentName: tracker.matchedStudent?.name || tracker.rawName || 'Siswa',
           className: tracker.matchedStudent?.classId || tracker.rawClass || undefined,
-          submissionCount: tracker.rowIndices.length,
+          submissionCount: tracker.rowEntries.length,
           selectedRowNumber: lastRowNumber,
           skippedRowNumbers,
         };
@@ -2616,6 +2625,8 @@ export class GoogleIntegrationService {
       const nisnCol = this.autoDetectNisnColumn(headers, rows, allDbStudents);
       const nameCol = this.autoDetectNameColumn(headers);
       const scoreCol = this.autoDetectScoreColumn(headers);
+      const timestampCol = this.autoDetectTimestampColumn(headers);
+      const sheetDayFirstHint = this.detectSheetDayFirst(rows, timestampCol);
 
       // Normalisasi target NISN siswa
       const targetNisnRaw = String(student.nisn).trim();
@@ -2624,11 +2635,14 @@ export class GoogleIntegrationService {
       const targetNoZero = targetDigits.replace(/^0+/, '');
       const targetStudentName = (student.name || '').toLowerCase().trim();
 
-      // Cari baris siswa dari yang paling baru (submisi terakhir)
-      let matchedRow: Record<string, string> | null = null;
+      // Cari baris siswa dengan memprioritaskan Timestamp terbaru (fallback urutan baris terbawah)
+      let bestNisnMatch: { row: Record<string, string>; index: number; tsMs?: number } | null = null;
+      let bestNameMatch: { row: Record<string, string>; index: number; tsMs?: number } | null = null;
 
-      for (let i = rows.length - 1; i >= 0; i--) {
+      for (let i = 0; i < rows.length; i++) {
         const row = rows[i];
+        if (detectedKeyRow && row === detectedKeyRow) continue;
+
         let rowNisn = (nisnCol ? row[nisnCol] : '') || '';
         if (!rowNisn || !/\d/.test(rowNisn)) {
           for (const [k, v] of Object.entries(row)) {
@@ -2646,6 +2660,7 @@ export class GoogleIntegrationService {
         const rowClean = this.normalizeNisn(rowNisn);
         const rowDigits = String(rowNisn).replace(/\D/g, '');
         const rowNoZero = rowDigits.replace(/^0+/, '');
+        const tsMs = this.extractRowTimestampMs(row, timestampCol, sheetDayFirstHint);
 
         // 1. Cocokkan NISN
         const isNisnMatch = Boolean(
@@ -2657,23 +2672,28 @@ export class GoogleIntegrationService {
         );
 
         if (isNisnMatch) {
-          matchedRow = row;
-          break;
+          if (!bestNisnMatch || this.isRowNewerByTimestamp(tsMs, i, bestNisnMatch.tsMs, bestNisnMatch.index)) {
+            bestNisnMatch = { row, index: i, tsMs };
+          }
+          continue;
         }
 
         // 2. Fallback pencocokan nama lengkap jika NISN di sheet tidak diisi dengan benar
-        if (!matchedRow && targetStudentName) {
+        if (targetStudentName) {
           const rowName = (nameCol ? row[nameCol] : '') || '';
           if (rowName) {
             const cleanRowName = rowName.toLowerCase().replace(/[^a-z0-9]/g, ' ').trim();
             const cleanTargetName = targetStudentName.replace(/[^a-z0-9]/g, ' ').trim();
             if (cleanRowName === cleanTargetName || (cleanRowName.length > 5 && cleanTargetName.includes(cleanRowName))) {
-              matchedRow = row;
-              break;
+              if (!bestNameMatch || this.isRowNewerByTimestamp(tsMs, i, bestNameMatch.tsMs, bestNameMatch.index)) {
+                bestNameMatch = { row, index: i, tsMs };
+              }
             }
           }
         }
       }
+
+      const matchedRow = bestNisnMatch?.row || bestNameMatch?.row || null;
 
       if (!matchedRow) {
         return {
@@ -3200,13 +3220,74 @@ export class GoogleIntegrationService {
   // ─── Auto-Sync Helpers (Feature: Poll Google Sheet CSV every 5 min) ──────────
 
   /**
+   * Deteksi kolom Timestamp / waktu submit dari daftar header Google Sheet.
+   */
+  public static autoDetectTimestampColumn(headers: string[]): string | undefined {
+    const exactOrPrefix = headers.find(h => {
+      const l = h.toLowerCase().trim();
+      return (
+        l === 'timestamp' ||
+        l.startsWith('timestamp') ||
+        l === 'waktu' ||
+        l.startsWith('waktu pengiriman') ||
+        l === 'waktu submit' ||
+        l === 'tanggal' ||
+        l === 'date' ||
+        l === 'time'
+      );
+    });
+    if (exactOrPrefix) return exactOrPrefix;
+
+    return headers.find(h => {
+      const l = h.toLowerCase().trim();
+      return l.length < 40 && (l.includes('timestamp') || l.includes('waktu') || l.includes('tanggal'));
+    });
+  }
+
+  /**
+   * Deteksi locale tanggal pada sheet (`true` = DD/MM/YYYY, `false` = MM/DD/YYYY)
+   * berdasarkan baris yang komponen tanggal/bulannya > 12 agar tanggal ambigu (mis. 01/12/2026) konsisten.
+   */
+  public static detectSheetDayFirst(rows: Record<string, string>[], timestampCol?: string): boolean | undefined {
+    for (const row of rows) {
+      const rawTs = timestampCol ? row[timestampCol] : this.findRawTimestampValue(row);
+      if (!rawTs) continue;
+      const m = rawTs.trim().match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})(?:\s+\d{1,2}[:.]\d{1,2}(?:[:.]\d{1,2})?)?$/);
+      if (!m) continue;
+      const part1 = parseInt(m[1], 10);
+      const part2 = parseInt(m[2], 10);
+      if (part1 > 12) return true;
+      if (part2 > 12) return false;
+    }
+    return undefined;
+  }
+
+  private static findRawTimestampValue(row: Record<string, string>): string {
+    for (const [k, v] of Object.entries(row)) {
+      if (!v || !String(v).trim()) continue;
+      const lk = k.toLowerCase().trim();
+      if (
+        lk === 'timestamp' ||
+        lk.startsWith('timestamp') ||
+        lk === 'waktu' ||
+        lk.startsWith('waktu pengiriman') ||
+        lk === 'tanggal' ||
+        lk === 'date'
+      ) {
+        return String(v).trim();
+      }
+    }
+    return '';
+  }
+
+  /**
    * Parse timestamp string dari Google Form CSV (format ISO, MM/DD/YYYY HH:mm:ss, atau DD/MM/YYYY HH.mm.ss)
    */
-  public static parseSheetTimestamp(rawTs?: string): string | undefined {
+  public static parseSheetTimestamp(rawTs?: string, dayFirstHint?: boolean): string | undefined {
     if (!rawTs || !rawTs.trim()) return undefined;
     const trimmed = rawTs.trim();
 
-    // Format Indonesia/Google Sheets: DD/MM/YYYY HH.mm.ss atau DD/MM/YYYY HH:mm:ss
+    // Format Indonesia/Google Sheets: DD/MM/YYYY HH.mm.ss atau MM/DD/YYYY HH:mm:ss
     const idMatch = trimmed.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})(?:\s+(\d{1,2})[:.](\d{1,2})(?:[:.](\d{1,2}))?)?$/);
     if (idMatch) {
       const part1 = parseInt(idMatch[1], 10);
@@ -3215,8 +3296,8 @@ export class GoogleIntegrationService {
       const hour = idMatch[4] ? parseInt(idMatch[4], 10) : 0;
       const min = idMatch[5] ? parseInt(idMatch[5], 10) : 0;
       const sec = idMatch[6] ? parseInt(idMatch[6], 10) : 0;
-      // Google Form default US locale (MM/DD/YYYY) vs ID locale (DD/MM/YYYY)
-      const isDayFirst = part1 > 12;
+      // Prioritaskan deteksi locale sheet; jika ambigu, fallback part1 > 12 -> DD/MM/YYYY
+      const isDayFirst = part1 > 12 ? true : (part2 > 12 ? false : (dayFirstHint ?? false));
       const day = isDayFirst ? part1 : part2;
       const month = (isDayFirst ? part2 : part1) - 1;
       const dt = new Date(year, month, day, hour, min, sec);
@@ -3228,6 +3309,40 @@ export class GoogleIntegrationService {
       return parsed.toISOString();
     }
     return undefined;
+  }
+
+  /**
+   * Ekstrak epoch milidetik dari baris sheet untuk perbandingan kronologis submisi ganda.
+   */
+  public static extractRowTimestampMs(
+    row: Record<string, string>,
+    timestampCol?: string,
+    dayFirstHint?: boolean
+  ): number | undefined {
+    const rawTs = timestampCol ? row[timestampCol] : this.findRawTimestampValue(row);
+    const iso = this.parseSheetTimestamp(rawTs, dayFirstHint);
+    if (!iso) return undefined;
+    const ms = Date.parse(iso);
+    return Number.isFinite(ms) ? ms : undefined;
+  }
+
+  /**
+   * Bandingkan dua baris submisi: prioritaskan Timestamp paling baru;
+   * jika Timestamp sama atau tidak tersedia, fallback ke urutan baris lebih bawah.
+   */
+  public static isRowNewerByTimestamp(
+    candidateMs: number | undefined,
+    candidateOrder: number,
+    currentMs: number | undefined,
+    currentOrder: number
+  ): boolean {
+    if (candidateMs !== undefined && currentMs !== undefined) {
+      if (candidateMs !== currentMs) return candidateMs > currentMs;
+      return candidateOrder > currentOrder;
+    }
+    if (candidateMs !== undefined && currentMs === undefined) return true;
+    if (candidateMs === undefined && currentMs !== undefined) return false;
+    return candidateOrder > currentOrder;
   }
 
   /**
@@ -3254,6 +3369,7 @@ export class GoogleIntegrationService {
   }> {
     const cleanUrls = Array.from(new Set((sheetUrls || []).map(u => (u || '').trim()).filter(Boolean)));
     const matchedByStudentId = new Map<string, { score?: number; submittedAt?: string }>();
+    const matchedMeta = new Map<string, { tsMs?: number; seqIdx: number }>();
     const sheetStatuses: Array<{ url: string; ok: boolean; error?: string; rowCount: number }> = [];
     const unmatchedSamples: string[] = [];
     const duplicateSamples: string[] = [];
@@ -3262,6 +3378,7 @@ export class GoogleIntegrationService {
     let unmatchedRowsCount = 0;
     let duplicateRowsCount = 0;
     let answerKeyRowCount = 0;
+    let globalSeqIdx = 0;
     const seenMatchedStudentIds = new Set<string>();
 
     const nonKeyStudents = (dbStudents || []).filter(s => !s.isAnswerKeyAccount);
@@ -3288,10 +3405,8 @@ export class GoogleIntegrationService {
           const l = h.toLowerCase().trim();
           return l === 'kelas' || l === 'rombel' || l.startsWith('kelas ') || l.includes('nama kelas') || l.includes('pilih kelas');
         }) || '';
-        const timestampCol = headers.find(h => {
-          const l = h.toLowerCase().trim();
-          return l.includes('timestamp') || l === 'waktu' || l.startsWith('waktu pengiriman') || l === 'tanggal' || l === 'date';
-        }) || '';
+        const timestampCol = this.autoDetectTimestampColumn(headers) || '';
+        const sheetDayFirstHint = this.detectSheetDayFirst(rows, timestampCol);
 
         const extractRowNisnLive = (row: Record<string, string>): string => {
           const primary = (nisnCol ? row[nisnCol] : '')?.trim() || '';
@@ -3468,14 +3583,19 @@ export class GoogleIntegrationService {
             }
           }
 
-          const rawTs = timestampCol ? row[timestampCol] : '';
-          const submittedAt = this.parseSheetTimestamp(rawTs);
+          const tsMs = this.extractRowTimestampMs(row, timestampCol, sheetDayFirstHint);
+          const submittedAt = tsMs !== undefined ? new Date(tsMs).toISOString() : undefined;
+          const seqIdx = globalSeqIdx++;
+          const prevMeta = matchedMeta.get(matchedStudent.id);
 
-          // Baris terakhir di sheet menimpa baris sebelumnya (latest submission wins)
-          matchedByStudentId.set(matchedStudent.id, {
-            score: scoreNum,
-            submittedAt,
-          });
+          // Prioritaskan input dengan Timestamp paling baru (timeline input); fallback ke baris lebih bawah
+          if (!prevMeta || this.isRowNewerByTimestamp(tsMs, seqIdx, prevMeta.tsMs, prevMeta.seqIdx)) {
+            matchedMeta.set(matchedStudent.id, { tsMs, seqIdx });
+            matchedByStudentId.set(matchedStudent.id, {
+              score: scoreNum,
+              submittedAt,
+            });
+          }
         }
 
         sheetStatuses.push({ url, ok: true, rowCount: sheetStudentRowCount });
