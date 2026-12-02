@@ -210,6 +210,7 @@ export const AdminAppPage: React.FC<AdminAppPageProps> = ({ currentUser, onNavig
       draftMonitoringConfig.targetType !== monitoringConfig.targetType ||
       draftMonitoringConfig.targetId !== monitoringConfig.targetId ||
       draftMonitoringConfig.hideScores !== monitoringConfig.hideScores ||
+      Boolean(draftMonitoringConfig.allowExcelExport) !== Boolean(monitoringConfig.allowExcelExport) ||
       JSON.stringify(draftMonitoringConfig.targetPackageIds || []) !== JSON.stringify(monitoringConfig.targetPackageIds || [])
     );
   }, [draftMonitoringConfig, monitoringConfig]);
@@ -2877,6 +2878,45 @@ export const AdminAppPage: React.FC<AdminAppPageProps> = ({ currentUser, onNavig
                       className="sr-only peer"
                     />
                     <div className="w-11 h-6 bg-slate-200 peer-focus:outline-none rounded-full peer dark:bg-slate-700 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-slate-600 peer-checked:bg-amber-600"></div>
+                  </label>
+                </div>
+
+                {/* Saklar 3: Izinkan Export / Print Excel */}
+                <div className="p-4 bg-slate-50 dark:bg-slate-950 rounded-xl border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4">
+                  <div className="space-y-0.5">
+                    <div className="flex items-center gap-2">
+                      <FileSpreadsheet className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                      <h4 className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                        Izinkan Tombol Export / Print Excel di Halaman Monitoring
+                      </h4>
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {draftMonitoringConfig.allowExcelExport ? (
+                        <span className="flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400 font-medium">
+                          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                          <span>
+                            <strong>AKTIF:</strong> Pengunjung halaman <span className="font-mono">/rekap</span> dapat mengunduh laporan Excel sesuai filter yang sedang diterapkan
+                            {draftMonitoringConfig.hideScores ? ' (kolom nilai tetap disensor).' : '.'}
+                          </span>
+                        </span>
+                      ) : (
+                        <span className="flex items-center gap-1.5 text-slate-500 dark:text-slate-400 font-medium">
+                          <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                          <span><strong>NONAKTIF:</strong> Tombol unduh Excel disembunyikan dari halaman pemantauan publik.</span>
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(draftMonitoringConfig.allowExcelExport)}
+                      onChange={e => {
+                        setDraftMonitoringConfig(prev => ({ ...prev, allowExcelExport: e.target.checked }));
+                      }}
+                      className="sr-only peer"
+                    />
+                    <div className="w-11 h-6 bg-slate-200 peer-focus:outline-none rounded-full peer dark:bg-slate-700 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-slate-600 peer-checked:bg-emerald-600"></div>
                   </label>
                 </div>
 

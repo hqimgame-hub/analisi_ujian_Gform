@@ -3,7 +3,7 @@ import * as XLSX from 'xlsx';
 import {
   Score, Student, Tryout, Question, ClassRoom, User, Explanation,
   Material, Competency, AcademicYear, Answer, QuestionAnalysis, SchoolProfile,
-  Teacher, Subject, ExamPackage
+  Teacher, Subject, ExamPackage, StudentMonitoringItem
 } from '../types/database';
 import { AnalyticsService, QuestionAnalysisResult, StudentAnalyticsResult, ClassAnalyticsResult } from './analytics';
 import {
@@ -44,6 +44,23 @@ export interface TeacherStudentScoresExcelParams {
   students: TeacherStudentScoreExportItem[];
   schoolProfile?: SchoolProfile;
   teacherName?: string;
+}
+
+export interface LiveMonitoringExcelParams {
+  title: string;
+  subTitle?: string;
+  subjectName: string;
+  subjectCode?: string;
+  students: StudentMonitoringItem[];
+  hideScores: boolean;
+  dataSourceLabel: string;
+  filters: {
+    scopeLabel: string;
+    statusLabel: string;
+    searchQuery?: string;
+    sortLabel: string;
+  };
+  schoolProfile?: SchoolProfile;
 }
 
 export interface ReportTestSuiteResult {
@@ -2701,6 +2718,172 @@ export class ExportService {
     XLSX.utils.book_append_sheet(wb, ws, `Buku_Nilai`);
     const fileName = `Buku_Nilai_${className.replace(/\s+/g, '_')}_${new Date().toISOString().slice(0, 10)}.xlsx`;
     XLSX.writeFile(wb, fileName);
+  }
+
+  /**
+   * Export Halaman Monitoring Publik (/rekap) ke Excel sesuai filter aktif
+   */
+  public static exportLiveMonitoringExcel(params: LiveMonitoringExcelParams): string {
+    const {
+      title,
+      subTitle,
+      subjectName,
+      subjectCode,
+      students,
+      hideScores,
+      dataSourceLabel,
+      filters,
+      schoolProfile,
+    } = params;
+
+    const prof = this.resolveSchoolProfile(schoolProfile);
+    const now = new Date();
+    const downloadTimestamp = now.toLocaleString('id-ID', {
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+
+    const filterParts = [
+      `Lingkup: ${filters.scopeLabel}`,
+      `Status: ${filters.statusLabel}`,
+      `Urutan: ${filters.sortLabel}`,
+    ];
+    if (filters.searchQuery && filters.searchQuery.trim()) {
+      filterParts.push(`Pencarian: "${filters.searchQuery.trim()}"`);
+    }
+
+    const rows: (string | number)[][] = [
+      [prof.name || 'SISTEM ANALISIS UJIAN SEKOLAH'],
+      [`LAPORAN MONITORING UJIAN - ${title.toUpperCase()}${subTitle ? ` (${subTitle})` : ''}`],
+      [`Mata Pelajaran: ${subjectName}${subjectCode ? ` (${subjectCode})` : ''} | Sumber Data: ${dataSourceLabel}`],
+      [`Filter Diterapkan: ${filterParts.join(' | ')}`],
+      [`Waktu Unduh: ${downloadTimestamp} WIB | Privasi Nilai: ${hideScores ? 'Mode Sensor Aktif (Dirahasiakan)' : 'Terbuka'}`],
+      [],
+    ];
+
+    const headerRow: string[] = hideScores
+      ? ['No', 'NISN', 'Nama Siswa', 'L/P', 'Kelas', 'Status Pengerjaan', 'Waktu Submit', 'Nilai Akhir']
+      : ['No', 'NISN', 'Nama Siswa', 'L/P', 'Kelas', 'Status Pengerjaan', 'Waktu Submit', 'Nilai Akhir', 'KKM', 'Keterangan'];
+    rows.push(headerRow);
+
+    const formatSubmitTime = (isoOrStr?: string): string => {
+      if (!isoOrStr) return '-';
+      const parsed = new Date(isoOrStr);
+      if (isNaN(parsed.getTime())) return isoOrStr;
+      return `${parsed.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })} WIB`;
+    };
+
+    students.forEach((st, idx) => {
+      const statusText = st.isSubmitted ? 'Sudah Selesai' : 'Belum Mengerjakan';
+      const timeText = st.isSubmitted ? formatSubmitTime(st.submittedAt) : '-';
+
+      if (hideScores) {
+        rows.push([
+          idx + 1,
+          st.nisn ? `'${st.nisn}` : '-',
+          st.name,
+          st.gender || '-',
+          st.className || '-',
+          statusText,
+          timeText,
+          'Dirahasiakan',
+        ]);
+      } else {
+        const kkm = typeof st.passingGrade === 'number' ? st.passingGrade : 75;
+        const hasScore = st.isSubmitted && typeof st.score === 'number' && !isNaN(st.score);
+        const scoreVal: string | number = hasScore ? st.score! : '-';
+        const noteText = !st.isSubmitted
+          ? 'Belum Mengerjakan'
+          : hasScore
+          ? (st.score! >= kkm ? 'Tuntas KKM' : 'Belum Tuntas')
+          : 'Menunggu Nilai';
+
+        rows.push([
+          idx + 1,
+          st.nisn ? `'${st.nisn}` : '-',
+          st.name,
+          st.gender || '-',
+          st.className || '-',
+          statusText,
+          timeText,
+          scoreVal,
+          kkm,
+          noteText,
+        ]);
+      }
+    });
+
+    const totalCount = students.length;
+    const submittedCount = students.filter(s => s.isSubmitted).length;
+    const unsubmittedCount = totalCount - submittedCount;
+    const completionPct = totalCount > 0 ? Math.round((submittedCount / totalCount) * 100) : 0;
+
+    rows.push([]);
+    rows.push(['RINGKASAN DATA SESUAI FILTER']);
+    rows.push(['Total Siswa Ditampilkan', totalCount]);
+    rows.push(['Sudah Selesai', `${submittedCount} siswa (${completionPct}%)`]);
+    rows.push(['Belum Mengerjakan', `${unsubmittedCount} siswa`]);
+
+    if (!hideScores) {
+      const validScores = students
+        .filter(s => s.isSubmitted && typeof s.score === 'number' && !isNaN(s.score))
+        .map(s => s.score as number);
+      const avg = validScores.length > 0
+        ? Number((validScores.reduce((a, b) => a + b, 0) / validScores.length).toFixed(1))
+        : 0;
+      const highest = validScores.length > 0 ? Math.max(...validScores) : 0;
+      const lowest = validScores.length > 0 ? Math.min(...validScores) : 0;
+      rows.push(['Rata-rata Nilai', validScores.length > 0 ? avg : '-']);
+      rows.push(['Nilai Tertinggi', validScores.length > 0 ? highest : '-']);
+      rows.push(['Nilai Terendah', validScores.length > 0 ? lowest : '-']);
+    }
+
+    const ws = XLSX.utils.aoa_to_sheet(rows);
+    ws['!cols'] = hideScores
+      ? [
+          { wch: 6 },  // No
+          { wch: 16 }, // NISN
+          { wch: 32 }, // Nama Siswa
+          { wch: 6 },  // L/P
+          { wch: 14 }, // Kelas
+          { wch: 20 }, // Status
+          { wch: 16 }, // Waktu Submit
+          { wch: 16 }, // Nilai Akhir (Dirahasiakan)
+        ]
+      : [
+          { wch: 6 },  // No
+          { wch: 16 }, // NISN
+          { wch: 32 }, // Nama Siswa
+          { wch: 6 },  // L/P
+          { wch: 14 }, // Kelas
+          { wch: 20 }, // Status
+          { wch: 16 }, // Waktu Submit
+          { wch: 12 }, // Nilai Akhir
+          { wch: 10 }, // KKM
+          { wch: 18 }, // Keterangan
+        ];
+
+    const workbook = XLSX.utils.book_new();
+    const safeSheetName = (subjectName || 'Monitoring')
+      .replace(/[:\\/?*[\]]/g, '_')
+      .trim()
+      .slice(0, 31) || 'Monitoring';
+    XLSX.utils.book_append_sheet(workbook, ws, safeSheetName);
+
+    const sanitizeToken = (val: string) =>
+      val.trim().replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_+|_+$/g, '') || 'Semua';
+
+    const safeSub = sanitizeToken(subjectCode || subjectName);
+    const safeScope = sanitizeToken(filters.scopeLabel);
+    const safeStatus = sanitizeToken(filters.statusLabel);
+    const dateStr = now.toISOString().slice(0, 10);
+    const fileName = `Monitoring_${safeSub}_${safeScope}_${safeStatus}_${dateStr}.xlsx`;
+
+    XLSX.writeFile(workbook, fileName);
+    return fileName;
   }
 
   /**

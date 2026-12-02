@@ -4,10 +4,12 @@ import {
   Clock, AlertCircle, ArrowUpDown, ChevronDown, Lock,
   Sparkles, Users, Award, BookOpen, ArrowLeft, EyeOff,
   Check, School, ShieldAlert, BarChart3, Calendar, X,
-  LayoutGrid, Table, FileSpreadsheet, AlertTriangle, Wifi
+  LayoutGrid, Table, FileSpreadsheet, AlertTriangle, Wifi, Download
 } from 'lucide-react';
 import { dbService } from '../services/database';
+import { ExportService } from '../services/export';
 import { GoogleIntegrationService } from '../services/googleIntegration';
+import { useToast } from '../hooks/useToast';
 import { LiveMonitoringPayload, StudentMonitoringItem, MonitoringSubjectItem } from '../types/database';
 
 interface PublicExamMonitoringPageProps {
@@ -57,6 +59,8 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
   const [lastCloudSyncAt, setLastCloudSyncAt] = useState<string>('');
   const [liveSheetBySubject, setLiveSheetBySubject] = useState<Record<string, LiveSheetSubjectState>>({});
   const [showSheetDiagnostics, setShowSheetDiagnostics] = useState(false);
+  const [isExportingExcel, setIsExportingExcel] = useState(false);
+  const { toast } = useToast();
   const selectedSubjectIdRef = useRef<string>(selectedSubjectId);
   const syncInFlightRef = useRef<boolean>(false);
 
@@ -460,6 +464,53 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
   const currentSummary = scopedSummary;
   const currentCompletionPercentage = scopedSummary.completionPercentage;
   const isInitialLoading = (payload.isLoading || payload.subjects.length === 0) && payload.students.length === 0;
+
+  const handleExportExcel = () => {
+    if (!payload.config.allowExcelExport || filteredStudents.length === 0 || isExportingExcel) return;
+    setIsExportingExcel(true);
+    try {
+      const statusLabelMap: Record<StatusFilterType, string> = {
+        ALL: 'Semua Status',
+        SUBMITTED: 'Sudah Selesai',
+        UNSUBMITTED: 'Belum Mengerjakan',
+      };
+      const sortLabelMap: Record<SortByType, string> = {
+        CLASS_ASC: 'Kelas & Nama',
+        NAME_ASC: 'Nama Siswa (A-Z)',
+        TIME_DESC: 'Waktu Submit Terbaru',
+        SCORE_DESC: 'Nilai Tertinggi',
+        SCORE_ASC: 'Nilai Terendah',
+      };
+
+      const fileName = ExportService.exportLiveMonitoringExcel({
+        title: payload.title,
+        subTitle: payload.subTitle,
+        subjectName: activeSubjectObj?.name || 'Semua Mapel',
+        subjectCode: activeSubjectObj?.code,
+        students: filteredStudents,
+        hideScores: payload.config.hideScores,
+        dataSourceLabel: useActiveLive
+          ? `Live Google Spreadsheet (${activeLiveState?.fetchedAt || '-'})`
+          : `Cloud Sync (${lastCloudSyncAt || payload.lastSyncedAt})`,
+        filters: {
+          scopeLabel,
+          statusLabel: statusLabelMap[statusFilter],
+          searchQuery,
+          sortLabel: sortLabelMap[sortBy],
+        },
+        schoolProfile,
+      });
+
+      toast.success(
+        'Export Excel Berhasil',
+        `${filteredStudents.length} data siswa (${activeSubjectObj?.name || 'Monitoring'}) diunduh sebagai ${fileName}.`
+      );
+    } catch (err: any) {
+      toast.error('Gagal Export Excel', err?.message || 'Terjadi kesalahan saat membuat file Excel.');
+    } finally {
+      setIsExportingExcel(false);
+    }
+  };
 
   return (
     <div className="min-h-[calc(100vh-4rem)] bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 py-6 px-3 sm:px-6 transition-colors">
@@ -1036,10 +1087,24 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
               </button>
             </div>
 
-            <div className="flex items-center gap-3 w-full sm:w-auto justify-between sm:justify-end">
+            <div className="flex items-center gap-2 sm:gap-3 w-full sm:w-auto justify-between sm:justify-end flex-wrap">
               <div className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
                 <strong>{filteredStudents.length}</strong> / {scopedSummary.totalStudents} siswa
               </div>
+
+              {payload.config.allowExcelExport && (
+                <button
+                  type="button"
+                  onClick={handleExportExcel}
+                  disabled={isInitialLoading || filteredStudents.length === 0 || isExportingExcel}
+                  className="px-3 py-1.5 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs transition-all flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                  title={`Unduh Excel untuk ${filteredStudents.length} siswa sesuai filter aktif (${scopeLabel})`}
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5 shrink-0" />
+                  <span>{isExportingExcel ? 'Memproses...' : `Export Excel (${filteredStudents.length})`}</span>
+                  <Download className="w-3 h-3 shrink-0 opacity-85" />
+                </button>
+              )}
 
               {/* View Switcher: Tabel vs Kartu HP */}
               <div className="flex items-center gap-1 bg-slate-100 dark:bg-slate-800/80 p-0.5 rounded-xl border border-slate-200 dark:border-slate-700">

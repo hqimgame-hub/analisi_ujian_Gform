@@ -2310,6 +2310,7 @@ export class DatabaseService {
       targetId: defaultPackage ? (satPkg ? 'ALL_SAT' : defaultPackage.id) : 'TO 1',
       targetPackageIds: satPkg ? [satPkg.id] : (defaultPackage ? [defaultPackage.id] : undefined),
       hideScores: true,
+      allowExcelExport: false,
       lastUpdated: new Date().toISOString()
     };
     this.state.liveMonitoringConfig = defaultConfig;
