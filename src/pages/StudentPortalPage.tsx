@@ -108,7 +108,13 @@ export const StudentPortalPage: React.FC = () => {
         const freshStudent = freshStudents.find(s => s.id === currentId);
         if (freshStudent) {
           setVerifiedStudent(freshStudent);
-          const studentScores = freshScores.filter(s => s.studentId === freshStudent.id);
+          const freshClass = freshClasses.find(c => c.id === freshStudent.classId);
+          const allowedTryoutIds = new Set(
+            dbService.getTryoutsForStudent(freshStudent.classId, freshClass?.gradeLevel).map(t => t.id)
+          );
+          const studentScores = freshScores.filter(
+            s => s.studentId === freshStudent.id && allowedTryoutIds.has(s.tryoutId)
+          );
           setActiveScore(prev => {
             if (!prev) {
               return studentScores.find(s => s.tryoutId === selectedTryoutId) || studentScores[0] || null;
@@ -168,54 +174,24 @@ export const StudentPortalPage: React.FC = () => {
     return map;
   }, [allAnswersCache]);
 
-  // Filter Tryouts strictly scoped to verified student's class or existing scores
+  // Filter Tryouts strictly scoped to visible ExamPackages for verified student's class/grade
   const tryouts = useMemo(() => {
     if (!verifiedStudent) return allTryouts;
-
     const studentClass = allClasses.find(c => c.id === verifiedStudent.classId);
-
-    return allTryouts.filter(t => {
-      // 1. Jika siswa memiliki nilai di tryout ini (termasuk hasil upload guru mapel / eksternal), SELALU TAMPILKAN!
-      const hasScore = allScores.some(s => s.studentId === verifiedStudent.id && s.tryoutId === t.id);
-      if (hasScore) return true;
-
-      // 2. If linked to an ExamPackage (wadah), verify target classes
-      const pkg = t.packageId
-        ? dbService.getExamPackageById(t.packageId)
-        : (t.code ? dbService.getExamPackages().find(p => p.code && t.code.toLowerCase().startsWith(p.code.toLowerCase())) : null);
-      if (pkg) {
-        if (pkg.targetClassIds && pkg.targetClassIds.length > 0) {
-          return pkg.targetClassIds.includes(verifiedStudent.classId);
-        }
-        if (studentClass && pkg.targetGrades && pkg.targetGrades.length > 0) {
-          return pkg.targetGrades.includes(studentClass.gradeLevel);
-        }
-        // Jika paket tidak memiliki batasan eksplisit, cek pembatasan langsung pada tryout
-        if (t.targetClassIds && t.targetClassIds.length > 0) {
-          return t.targetClassIds.includes(verifiedStudent.classId);
-        }
-        return true;
-      }
-
-      // 3. Direct targetClassIds on tryout
-      if (t.targetClassIds && t.targetClassIds.length > 0) {
-        return t.targetClassIds.includes(verifiedStudent.classId);
-      }
-
-      // 4. Fallback for legacy data without packageId
-      return true;
-    });
-  }, [allTryouts, verifiedStudent, allClasses, allScores]);
+    return dbService.getTryoutsForStudent(verifiedStudent.classId, studentClass?.gradeLevel);
+  }, [allTryouts, verifiedStudent, allClasses, dbVersion]);
 
   // Ensure selectedTryoutId is valid within filtered tryouts, prioritizing tryouts with scores/explanations
   useEffect(() => {
-    if (tryouts.length > 0) {
-      const isCurrentValid = tryouts.some(t => t.id === selectedTryoutId);
-      if (!isCurrentValid) {
-        const toWithScore = tryouts.find(t => allScores.some(s => s.studentId === verifiedStudent?.id && s.tryoutId === t.id));
-        const toWithExp = tryouts.find(t => allExplanations.some(e => e.status === 'PUBLISHED' && (e.tryoutId === t.id || e.tryoutId === t.code)));
-        setSelectedTryoutId(toWithScore?.id || toWithExp?.id || tryouts[0].id);
-      }
+    if (tryouts.length === 0) {
+      if (selectedTryoutId) setSelectedTryoutId('');
+      return;
+    }
+    const isCurrentValid = tryouts.some(t => t.id === selectedTryoutId);
+    if (!isCurrentValid) {
+      const toWithScore = tryouts.find(t => allScores.some(s => s.studentId === verifiedStudent?.id && s.tryoutId === t.id));
+      const toWithExp = tryouts.find(t => allExplanations.some(e => e.status === 'PUBLISHED' && (e.tryoutId === t.id || e.tryoutId === t.code)));
+      setSelectedTryoutId(toWithScore?.id || toWithExp?.id || tryouts[0].id);
     }
   }, [tryouts, selectedTryoutId, allScores, verifiedStudent?.id, allExplanations]);
 
@@ -250,7 +226,11 @@ export const StudentPortalPage: React.FC = () => {
         setVerifiedStudent(student);
         setBirthDateInput(student.birthDate || '');
         setNisnInput(student.nisn);
-        const scores = allScores.filter(s => s.studentId === student.id);
+        const sClass = allClasses.find(c => c.id === student.classId);
+        const allowedTryoutIds = new Set(
+          dbService.getTryoutsForStudent(student.classId, sClass?.gradeLevel).map(t => t.id)
+        );
+        const scores = allScores.filter(s => s.studentId === student.id && allowedTryoutIds.has(s.tryoutId));
         const scoreObj = scores.find(s => s.tryoutId === selectedTryoutId) || scores[0];
         setActiveScore(scoreObj || null);
       }
@@ -338,13 +318,18 @@ export const StudentPortalPage: React.FC = () => {
       setFailedAttempts(0);
       sessionStorage.setItem('verified_student_id', student.id);
 
-      // Isolation: Find score matching verified student.id
-      const studentScores = allScores.filter(s => s.studentId === student.id);
+      // Isolation: Find score matching verified student.id within allowed visible containers
+      const sClass = allClasses.find(c => c.id === student.classId);
+      const allowedTryouts = dbService.getTryoutsForStudent(student.classId, sClass?.gradeLevel);
+      const allowedTryoutIds = new Set(allowedTryouts.map(t => t.id));
+      const studentScores = allScores.filter(s => s.studentId === student.id && allowedTryoutIds.has(s.tryoutId));
       const scoreObj = studentScores.find(s => s.tryoutId === selectedTryoutId) || studentScores[0];
 
       if (!scoreObj) {
         setActiveScore(null);
-        setErrorMessage(`Siswa ${student.name} terverifikasi, namun belum memiliki entri nilai pada paket ujian ${activeTryout?.title || 'terpilih'}.`);
+        if (allowedTryouts.length > 0) {
+          setErrorMessage(`Siswa ${student.name} terverifikasi, namun belum memiliki entri nilai pada wadah ujian yang ditampilkan.`);
+        }
       } else {
         setActiveScore(scoreObj);
       }
@@ -369,47 +354,32 @@ export const StudentPortalPage: React.FC = () => {
     setPortalTab('REPORT');
   };
 
-  // Sync active score when switching tryouts
+  // Sync active score when switching tryouts (strictly scoped to visible tryouts)
   useEffect(() => {
     if (verifiedStudent) {
-      const studentScores = allScores.filter(s => s.studentId === verifiedStudent.id);
-      const scoreObj = studentScores.find(s => s.tryoutId === selectedTryoutId) || studentScores[0];
+      if (tryouts.length === 0) {
+        setActiveScore(null);
+        return;
+      }
+      const visibleTryoutIds = new Set(tryouts.map(t => t.id));
+      const visibleStudentScores = allScores.filter(
+        s => s.studentId === verifiedStudent.id && visibleTryoutIds.has(s.tryoutId)
+      );
+      const scoreObj = visibleStudentScores.find(s => s.tryoutId === selectedTryoutId) || visibleStudentScores[0];
       setActiveScore(scoreObj || null);
     }
-  }, [selectedTryoutId, verifiedStudent, allScores]);
+  }, [selectedTryoutId, verifiedStudent, allScores, tryouts]);
 
   // Student class metadata
   const studentClassObj = verifiedStudent ? allClasses.find(c => c.id === verifiedStudent.classId) : null;
   const studentClassName = studentClassObj?.name || 'Kelas Siswa';
 
-  // Daftar seluruh Wadah Ujian yang menargetkan kelas/jenjang siswa ini
+  // Daftar seluruh Wadah Ujian yang diizinkan Admin untuk kelas/jenjang siswa ini
   const studentPackages = useMemo(() => {
     if (!verifiedStudent) return [];
     const cls = allClasses.find(c => c.id === verifiedStudent.classId);
-    const pkgs = dbService.getExamPackagesForStudent(verifiedStudent.classId, cls?.gradeLevel);
-    // Tambahkan wadah dari tryout yang memiliki nilai siswa meskipun tidak terdaftar otomatis
-    const packageIdsWithScore = new Set(
-      allScores
-        .filter(s => s.studentId === verifiedStudent.id)
-        .map(s => {
-          const t = allTryouts.find(tr => tr.id === s.tryoutId);
-          if (t?.packageId) return t.packageId;
-          if (t?.code) {
-            const matchPkg = dbService.getExamPackages().find(p => p.code && t.code.toLowerCase().startsWith(p.code.toLowerCase()));
-            return matchPkg?.id;
-          }
-          return undefined;
-        })
-        .filter(Boolean) as string[]
-    );
-    packageIdsWithScore.forEach(pkgId => {
-      if (!pkgs.some(p => p.id === pkgId)) {
-        const found = dbService.getExamPackageById(pkgId);
-        if (found) pkgs.push(found);
-      }
-    });
-    return pkgs;
-  }, [verifiedStudent, allClasses, allScores, allTryouts]);
+    return dbService.getExamPackagesForStudent(verifiedStudent.classId, cls?.gradeLevel);
+  }, [verifiedStudent, allClasses, dbVersion]);
 
   // Tryouts yang disaring berdasarkan wadah yang sedang dipilih
   const displayTryouts = useMemo(() => {
@@ -418,24 +388,29 @@ export const StudentPortalPage: React.FC = () => {
     }
     const currentPkg = studentPackages.find(p => p.id === selectedPackageId);
     const pkgCode = (currentPkg?.code || '').toLowerCase().trim();
-    const filtered = tryouts.filter(t => t.packageId === selectedPackageId || (pkgCode && t.code.toLowerCase().startsWith(pkgCode)));
-    return filtered.length > 0 ? filtered : tryouts;
+    return tryouts.filter(
+      t => t.packageId === selectedPackageId || (pkgCode && t.code.toLowerCase().startsWith(pkgCode))
+    );
   }, [tryouts, selectedPackageId, studentPackages]);
 
   // Auto-pilih wadah yang paling relevan untuk kelas siswa ini
   useEffect(() => {
-    if (studentPackages.length > 0) {
-      const isValid = studentPackages.some(p => p.id === selectedPackageId);
-      if (!isValid || selectedPackageId === 'ALL') {
-        const activeSumatif = studentPackages.find(p => p.status === 'ACTIVE' && (p.assessmentType === 'SAT' || p.assessmentType === 'SAS'));
-        const pkgWithScore = studentPackages.find(p =>
-          allScores.some(s => s.studentId === verifiedStudent?.id && tryouts.some(t => (t.packageId === p.id || (p.code && t.code.toLowerCase().startsWith(p.code.toLowerCase()))) && t.id === s.tryoutId))
-        );
-        const firstActive = studentPackages.find(p => p.status === 'ACTIVE');
-        setSelectedPackageId(activeSumatif?.id || pkgWithScore?.id || firstActive?.id || studentPackages[0].id);
+    if (studentPackages.length === 0) {
+      if (selectedPackageId !== 'ALL') {
+        setSelectedPackageId('ALL');
       }
+      return;
     }
-  }, [studentPackages, verifiedStudent?.id, allScores, tryouts]);
+    const isValid = studentPackages.some(p => p.id === selectedPackageId);
+    if (!isValid || selectedPackageId === 'ALL') {
+      const activeSumatif = studentPackages.find(p => p.status === 'ACTIVE' && (p.assessmentType === 'SAT' || p.assessmentType === 'SAS'));
+      const pkgWithScore = studentPackages.find(p =>
+        allScores.some(s => s.studentId === verifiedStudent?.id && tryouts.some(t => (t.packageId === p.id || (p.code && t.code.toLowerCase().startsWith(p.code.toLowerCase()))) && t.id === s.tryoutId))
+      );
+      const firstActive = studentPackages.find(p => p.status === 'ACTIVE');
+      setSelectedPackageId(activeSumatif?.id || pkgWithScore?.id || firstActive?.id || studentPackages[0].id);
+    }
+  }, [studentPackages, selectedPackageId, verifiedStudent?.id, allScores, tryouts]);
 
   // Sinkronisasi otomatis selectedTryoutId saat memilih wadah
   useEffect(() => {
@@ -715,20 +690,20 @@ export const StudentPortalPage: React.FC = () => {
   }, [verifiedStudent, effectiveQuestionSheetTryoutId, dbVersion, isSumatifPackage, selectedSumatifSubjectId, allQuestions]);
 
 
-  // Kumpulkan semua ID tryout yang berada dalam satu stage/siklus yang sama (misal semua tryout "TO 2")
+  // Kumpulkan semua ID tryout yang berada dalam satu stage/siklus yang sama (hanya dari tryouts yang diizinkan untuk siswa)
   const stageSiblingTryoutIds = useMemo(() => {
-    if (!selectedTryoutId) return new Set<string>();
-    const currentTo = tryouts.find(t => t.id === selectedTryoutId || t.code === selectedTryoutId) || allTryouts.find(t => t.id === selectedTryoutId || t.code === selectedTryoutId);
-    if (!currentTo) return new Set<string>([selectedTryoutId]);
+    if (!selectedTryoutId || tryouts.length === 0) return new Set<string>();
+    const currentTo = tryouts.find(t => t.id === selectedTryoutId || t.code === selectedTryoutId);
+    if (!currentTo) return new Set<string>();
 
     const examPkgs = dbService.getExamPackages();
-    const groupKey = resolveTryoutGroup(currentTo, allTryouts, examPkgs);
+    const groupKey = resolveTryoutGroup(currentTo, tryouts, examPkgs);
     const ids = new Set<string>([currentTo.id]);
     if (currentTo.code) ids.add(currentTo.code);
 
     if (groupKey && groupKey !== TRYOUT_GROUP_NONE) {
-      allTryouts.forEach(t => {
-        if (resolveTryoutGroup(t, allTryouts, examPkgs) === groupKey) {
+      tryouts.forEach(t => {
+        if (resolveTryoutGroup(t, tryouts, examPkgs) === groupKey) {
           ids.add(t.id);
           if (t.code) ids.add(t.code);
         }
@@ -736,18 +711,19 @@ export const StudentPortalPage: React.FC = () => {
     }
 
     return ids;
-  }, [selectedTryoutId, tryouts, allTryouts]);
+  }, [selectedTryoutId, tryouts]);
 
   // Published Explanations for selected Tryout stage / group
   const publishedExplanations = useMemo(() => {
+    if (!selectedTryoutId || tryouts.length === 0) return [];
+    const targetTo = tryouts.find(t => t.id === selectedTryoutId);
     return allExplanations.filter(e => {
       if (e.status !== 'PUBLISHED') return false;
       if (stageSiblingTryoutIds.has(e.tryoutId)) return true;
       if (e.tryoutId === selectedTryoutId) return true;
-      const targetTo = allTryouts.find(t => t.id === selectedTryoutId);
       return Boolean(targetTo && (e.tryoutId === targetTo.code || e.tryoutId === targetTo.id));
     });
-  }, [allExplanations, selectedTryoutId, stageSiblingTryoutIds, allTryouts]);
+  }, [allExplanations, selectedTryoutId, stageSiblingTryoutIds, tryouts]);
 
   // Ranking & Tie-Breaker Calculation (Multi-tier: Total Score -> Total Correct -> Math Correct)
   const mathSubject = allSubjects.find(s => s.code === 'MAT' || s.name.toLowerCase().includes('matematika')) || allSubjects[0];
@@ -1386,7 +1362,7 @@ export const StudentPortalPage: React.FC = () => {
             </div>
 
             {/* 1.5 PERSISTENT GLOBAL FILTER BAR (WADAH & PELAKSANAAN / MAPEL) */}
-            {tryouts.length > 0 && (
+            {studentPackages.length > 0 && (
               <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-3 transition-colors">
                 <div className="flex items-center gap-3">
                   <div className="w-9 h-9 rounded-xl bg-indigo-50 dark:bg-indigo-950/80 text-indigo-600 dark:text-indigo-400 flex items-center justify-center shrink-0">
@@ -1410,7 +1386,7 @@ export const StudentPortalPage: React.FC = () => {
                     <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
                       {isSumatifPackage
                         ? `Menampilkan data ${activePackage?.title} — Evaluasi semesteran seluruh mata pelajaran`
-                        : `Wadah aktif: ${activePackage?.title || 'Try Out Mandiri'} — Pilih tahapan pelaksanaan di samping`}
+                        : `Wadah aktif: ${activePackage?.title || 'Wadah Try Out'} — Pilih tahapan pelaksanaan di samping`}
                     </p>
                   </div>
                 </div>
@@ -1427,7 +1403,9 @@ export const StudentPortalPage: React.FC = () => {
                       onChange={e => setSelectedPackageId(e.target.value)}
                       className="px-3 py-2 bg-indigo-50 dark:bg-indigo-950/70 border border-indigo-200 dark:border-indigo-800 rounded-xl text-xs font-bold text-indigo-700 dark:text-indigo-300 focus:outline-none focus:ring-2 focus:ring-indigo-500 cursor-pointer max-w-[210px] truncate"
                     >
-                      <option value="ALL">Semua Wadah / Mandiri</option>
+                      {studentPackages.length > 1 && (
+                        <option value="ALL">Semua Wadah Tersedia</option>
+                      )}
                       {studentPackages.map(pkg => (
                         <option key={pkg.id} value={pkg.id}>
                           {pkg.assessmentType === 'SAS' ? '[SAS] ' : pkg.assessmentType === 'SAT' ? '[SAT] ' : '[TO] '}
@@ -1447,6 +1425,10 @@ export const StudentPortalPage: React.FC = () => {
                       <div className="px-3 py-2 bg-emerald-50 dark:bg-emerald-950/70 border border-emerald-200 dark:border-emerald-800 rounded-xl text-xs font-bold text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5">
                         <CheckCircle2 className="w-3.5 h-3.5" />
                         <span>Kompilasi Seluruh Mapel ({activePackage?.subjects?.length || 0} Mapel)</span>
+                      </div>
+                    ) : displayTryouts.length === 0 ? (
+                      <div className="px-3 py-2 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-semibold text-slate-500 dark:text-slate-400">
+                        Belum ada tahapan ujian
                       </div>
                     ) : (
                       <select
@@ -1538,17 +1520,17 @@ export const StudentPortalPage: React.FC = () => {
               </button>
             </div>
 
-            {/* INFO JIKA KELAS SISWA TIDAK TERMASUK DALAM PAKET UJIAN APAPUN */}
-            {tryouts.length === 0 && (
+            {/* INFO JIKA KELAS SISWA BELUM MEMILIKI WADAH UJIAN YANG DITAMPILKAN */}
+            {(studentPackages.length === 0 || (!isSumatifPackage && tryouts.length === 0)) && (
               <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-8 text-center space-y-3">
                 <div className="w-12 h-12 rounded-2xl bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400 flex items-center justify-center mx-auto">
                   <AlertTriangle className="w-6 h-6" />
                 </div>
                 <h3 className="text-base font-bold text-slate-900 dark:text-slate-100">
-                  Belum Ada Paket Ujian untuk Kelas {studentClassName}
+                  Belum Ada Wadah Ujian yang Ditampilkan untuk Kelas {studentClassName}
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
-                  Akun Anda terdaftar di kelas <strong>{studentClassName}</strong>. Saat ini belum ada paket ujian atau try out yang ditargetkan untuk kelas Anda. Hasil ujian jenjang/kelas lain tidak ditampilkan demi privasi dan keteraturan data.
+                  Akun Anda terdaftar di kelas <strong>{studentClassName}</strong>. Saat ini belum ada wadah ujian (Try Out, SAS, atau SAT) yang dibuka atau dipublikasikan oleh admin sekolah untuk kelas Anda. Silakan cek kembali secara berkala sesuai arahan sekolah.
                 </p>
               </div>
             )}
@@ -2003,7 +1985,7 @@ export const StudentPortalPage: React.FC = () => {
             )}
 
             {/* TAB 2: GRAFIK PROGRES LINTAS TO & REKAP SELURUH MAPEL (TRY OUT) / PROFIL RADAR & KKTP (SAS / SAT) */}
-            {portalTab === 'TREND_RECAP' && (
+            {portalTab === 'TREND_RECAP' && studentPackages.length > 0 && (tryouts.length > 0 || isSumatifPackage) && (
               isSumatifPackage && sumatifProfile ? (
                 <StudentSumatifView profile={sumatifProfile} />
               ) : (
@@ -2217,7 +2199,7 @@ export const StudentPortalPage: React.FC = () => {
             )}
 
             {/* TAB 3: REKAP BUTIR SOAL YANG DIKERJAKAN */}
-            {portalTab === 'QUESTION_SHEET' && (
+            {portalTab === 'QUESTION_SHEET' && studentPackages.length > 0 && (tryouts.length > 0 || isSumatifPackage) && (
               <div className="space-y-4 animate-fade-in">
                 {/* Selector Mapel untuk Mode SAT/SAS */}
                 {isSumatifPackage && activePackage?.subjects && activePackage.subjects.length > 0 && (
@@ -2435,7 +2417,7 @@ export const StudentPortalPage: React.FC = () => {
             )}
 
             {/* TAB 4: PUSAT MEDIA PEMBAHASAN RESMI (PDF & VIDEO YOUTUBE) */}
-            {portalTab === 'EXPLANATIONS' && (() => {
+            {portalTab === 'EXPLANATIONS' && studentPackages.length > 0 && (tryouts.length > 0 || isSumatifPackage) && (() => {
               const isMatchExpSub = (expSubId?: string, targetSubId?: string) => {
                 if (!expSubId || !targetSubId) return false;
                 if (expSubId === targetSubId) return true;

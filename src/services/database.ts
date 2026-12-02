@@ -1067,17 +1067,29 @@ export class DatabaseService {
             );
           const localSubsJson = mapSubSig(local.subjects);
           const cloudSubsJson = mapSubSig(cloudPkg.subjects);
+          const resolvedCloudShow =
+            cloudPkg.showInStudentPortal !== undefined ? cloudPkg.showInStudentPortal : local.showInStudentPortal;
+          const resolvedCloudVisibleGrades =
+            cloudPkg.studentVisibleGrades !== undefined ? cloudPkg.studentVisibleGrades : local.studentVisibleGrades;
           if (
             local.id !== cloudPkg.id ||
             local.title !== cloudPkg.title ||
             local.status !== cloudPkg.status ||
             local.assessmentType !== cloudPkg.assessmentType ||
             local.updatedAt !== cloudPkg.updatedAt ||
+            local.showInStudentPortal !== resolvedCloudShow ||
+            JSON.stringify(local.studentVisibleGrades ?? null) !== JSON.stringify(resolvedCloudVisibleGrades ?? null) ||
             JSON.stringify(local.targetGrades || []) !== JSON.stringify(cloudPkg.targetGrades || []) ||
             JSON.stringify(local.targetClassIds || []) !== JSON.stringify(cloudPkg.targetClassIds || []) ||
             localSubsJson !== cloudSubsJson
           ) {
-            this.state.examPackages[idx] = { ...local, ...cloudPkg, id: cloudPkg.id || local.id };
+            this.state.examPackages[idx] = {
+              ...local,
+              ...cloudPkg,
+              id: cloudPkg.id || local.id,
+              showInStudentPortal: resolvedCloudShow,
+              studentVisibleGrades: resolvedCloudVisibleGrades,
+            };
             changed = true;
           }
         }
@@ -3703,7 +3715,63 @@ export class DatabaseService {
       this.logAudit(currentUser, 'UPDATE_EXAM_PACKAGE_STATUS', 'TRYOUT', `Mengubah status Paket Ujian ${pkg.title} menjadi '${status}'`);
     }
     this.persistState();
+    this.notifyListeners();
     if (this.supabaseSyncEnabled) sdb.syncExamPackage(pkg).catch(() => {});
+  }
+
+  /**
+   * Mengatur visibilitas wadah (ExamPackage) di Portal Siswa beserta jenjang yang diizinkan.
+   */
+  public updateExamPackageStudentVisibility(
+    id: string,
+    showInStudentPortal: boolean,
+    studentVisibleGrades?: string[],
+    currentUser?: any
+  ): void {
+    if (currentUser) {
+      this.assertAdmin(currentUser, 'UPDATE_EXAM_PACKAGE_VISIBILITY');
+    }
+    const pkg = this.getExamPackageById(id);
+    if (!pkg) return;
+    pkg.showInStudentPortal = showInStudentPortal;
+    pkg.studentVisibleGrades = Array.isArray(studentVisibleGrades) ? studentVisibleGrades : undefined;
+    pkg.updatedAt = new Date().toISOString();
+    if (currentUser) {
+      const gradeSummary = !showInStudentPortal
+        ? 'Disembunyikan'
+        : (pkg.studentVisibleGrades ? `Kelas ${pkg.studentVisibleGrades.join(', ') || '-'}` : 'Semua Kelas Target');
+      this.logAudit(
+        currentUser,
+        'UPDATE_EXAM_PACKAGE_VISIBILITY',
+        'TRYOUT',
+        `Mengatur visibilitas Portal Siswa untuk wadah ${pkg.title} (${pkg.code}): ${gradeSummary}`
+      );
+    }
+    this.persistState();
+    this.notifyListeners();
+    if (this.supabaseSyncEnabled) sdb.syncExamPackage(pkg).catch(() => {});
+  }
+
+  /**
+   * Menautkan Try Out di luar wadah ke dalam Wadah (ExamPackage) tertentu.
+   */
+  public assignTryoutToPackage(tryoutId: string, packageId: string, currentUser?: any): void {
+    if (currentUser) {
+      this.assertAdmin(currentUser, 'ASSIGN_TRYOUT_TO_PACKAGE');
+    }
+    const tryout = this.getTryoutById(tryoutId);
+    const pkg = this.getExamPackageById(packageId);
+    if (!tryout || !pkg) return;
+
+    this.updateTryout(
+      tryout.id,
+      {
+        packageId: pkg.id,
+        assessmentType: pkg.assessmentType,
+        ...(pkg.targetClassIds && pkg.targetClassIds.length > 0 ? { targetClassIds: pkg.targetClassIds } : {}),
+      },
+      currentUser
+    );
   }
 
   public updateExamPackageSubject(
@@ -3756,26 +3824,82 @@ export class DatabaseService {
   }
 
   /**
+   * Mencari Wadah (ExamPackage) induk untuk sebuah Tryout berdasarkan packageId atau awalan kode.
+   */
+  public resolvePackageForTryout(tryout: Tryout): ExamPackage | undefined {
+    if (tryout.packageId) {
+      const byId = this.getExamPackageById(tryout.packageId);
+      if (byId) return byId;
+    }
+    if (tryout.code) {
+      const lowerCode = tryout.code.toLowerCase().trim();
+      return this.getExamPackages().find(
+        p => p.code && lowerCode.startsWith(p.code.toLowerCase().trim())
+      );
+    }
+    return undefined;
+  }
+
+  /**
+   * Menentukan apakah suatu Wadah (ExamPackage) boleh tampil di halaman Portal Siswa
+   * untuk kelas dan jenjang siswa tertentu.
+   */
+  public isExamPackageVisibleToStudent(
+    pkg: ExamPackage,
+    studentClassId: string,
+    gradeLevel?: string
+  ): boolean {
+    if (pkg.status === 'DRAFT') return false;
+    if (pkg.showInStudentPortal === false) return false;
+
+    const resolvedGrade =
+      gradeLevel || (this.state.classes || []).find(c => c.id === studentClassId)?.gradeLevel;
+
+    // 1. Cek cakupan kelas/jenjang target peserta
+    let matchesTarget = false;
+    if (pkg.targetClassIds && pkg.targetClassIds.length > 0) {
+      matchesTarget = pkg.targetClassIds.includes(studentClassId);
+    } else if (resolvedGrade && pkg.targetGrades && pkg.targetGrades.length > 0) {
+      matchesTarget = pkg.targetGrades.includes(resolvedGrade);
+    }
+    if (!matchesTarget) return false;
+
+    // 2. Cek pembatasan jenjang khusus Portal Siswa (jika diatur Admin)
+    if (Array.isArray(pkg.studentVisibleGrades)) {
+      if (pkg.studentVisibleGrades.length === 0) return false;
+      if (resolvedGrade && !pkg.studentVisibleGrades.includes(resolvedGrade)) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  /**
    * Filter Paket Ujian untuk Siswa:
-   * Siswa hanya melihat paket ujian yang mengikutsertakan kelas siswa tersebut.
+   * Siswa hanya melihat wadah yang aktif untuk kelasnya dan diizinkan tampil di Portal Siswa.
    */
   public getExamPackagesForStudent(studentClassId: string, gradeLevel?: string): ExamPackage[] {
     const all = this.getExamPackages();
-    return all.filter(pkg => {
-      // Pastikan paket aktif/komplit (tidak draft jika siswa yang melihat)
-      if (pkg.status === 'DRAFT') return false;
+    return all.filter(pkg => this.isExamPackageVisibleToStudent(pkg, studentClassId, gradeLevel));
+  }
 
-      // Jika targetClassIds dispesifikasikan, periksa apakah kelas siswa ada di dalamnya
-      if (pkg.targetClassIds && pkg.targetClassIds.length > 0) {
-        return pkg.targetClassIds.includes(studentClassId);
+  /**
+   * Filter Tryout untuk Siswa:
+   * Hanya menampilkan tryout yang berada di dalam Wadah yang diizinkan tampil untuk siswa tersebut.
+   * Tryout mandiri di luar wadah otomatis disembunyikan hingga dimasukkan ke wadah.
+   */
+  public getTryoutsForStudent(studentClassId: string, gradeLevel?: string): Tryout[] {
+    return this.getTryouts().filter(t => {
+      const pkg = this.resolvePackageForTryout(t);
+      if (!pkg) return false;
+      if (!this.isExamPackageVisibleToStudent(pkg, studentClassId, gradeLevel)) {
+        return false;
       }
-
-      // Fallback: periksa jenjang tingkat (gradeLevel) jika targetClassIds kosong
-      if (gradeLevel && pkg.targetGrades && pkg.targetGrades.length > 0) {
-        return pkg.targetGrades.includes(gradeLevel);
+      if (t.targetClassIds && t.targetClassIds.length > 0 && !t.targetClassIds.includes(studentClassId)) {
+        return false;
       }
-
-      return false;
+      return true;
     });
   }
 

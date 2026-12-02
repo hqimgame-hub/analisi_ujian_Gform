@@ -193,6 +193,10 @@ export interface ExamPackage {
   academicYearId: string;
   targetGrades: string[]; // e.g. ['7', '8', '9'] or ['X', 'XI', 'XII']
   targetClassIds: string[]; // e.g. ['cls-9a', 'cls-9b']
+  /** Menentukan apakah wadah ini ditampilkan di halaman Portal Siswa (default: true) */
+  showInStudentPortal?: boolean;
+  /** Daftar jenjang yang diizinkan melihat wadah ini di Portal Siswa (kosong/undefined = ikuti semua jenjang pada targetGrades/targetClassIds) */
+  studentVisibleGrades?: string[];
   startDate: string;
   endDate: string;
   status: TryoutStatus;

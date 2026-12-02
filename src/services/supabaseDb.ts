@@ -213,6 +213,8 @@ function toSupabaseExamPackage(pkg: ExamPackage, supabaseAcademicYearId?: string
     academic_year_id: ayId,
     target_grades: pkg.targetGrades || [],
     target_class_ids: pkg.targetClassIds || [],
+    show_in_student_portal: pkg.showInStudentPortal !== false,
+    student_visible_grades: Array.isArray(pkg.studentVisibleGrades) ? pkg.studentVisibleGrades : null,
     start_date: pkg.startDate || new Date().toISOString(),
     end_date: pkg.endDate || new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
     status: pkg.status || 'ACTIVE',
@@ -232,6 +234,8 @@ function fromSupabaseExamPackage(row: Record<string, unknown>, subjects: ExamPac
   }
 
   const cleanDescription = desc.replace(/\[TYPE:(SAT|SAS)\]\s*/g, '').trim() || undefined;
+  const hasVisibilityCol = Object.prototype.hasOwnProperty.call(row, 'show_in_student_portal');
+  const hasVisibleGradesCol = Object.prototype.hasOwnProperty.call(row, 'student_visible_grades');
 
   return {
     id: String(row.id),
@@ -241,6 +245,10 @@ function fromSupabaseExamPackage(row: Record<string, unknown>, subjects: ExamPac
     academicYearId: String(row.academic_year_id),
     targetGrades: Array.isArray(row.target_grades) ? (row.target_grades as string[]) : [],
     targetClassIds: Array.isArray(row.target_class_ids) ? (row.target_class_ids as string[]) : [],
+    ...(hasVisibilityCol ? { showInStudentPortal: row.show_in_student_portal !== false } : {}),
+    ...(hasVisibleGradesCol && Array.isArray(row.student_visible_grades)
+      ? { studentVisibleGrades: row.student_visible_grades as string[] }
+      : {}),
     startDate: String(row.start_date || new Date().toISOString()),
     endDate: String(row.end_date || new Date().toISOString()),
     status: (row.status as ExamPackage['status']) || 'ACTIVE',
@@ -1363,19 +1371,42 @@ class SupabaseDbService {
       const payload = toSupabaseExamPackage(pkg, ayId);
       let pkgId: string | null = null;
 
+      const buildFallbackPayload = (base: Record<string, unknown>, stripVisibilityCols: boolean, useLegacyType: boolean) => {
+        const next: Record<string, unknown> = { ...base };
+        if (stripVisibilityCols) {
+          delete next.show_in_student_portal;
+          delete next.student_visible_grades;
+        }
+        if (useLegacyType) {
+          const fallbackType = (pkg.assessmentType === 'SAT' || pkg.assessmentType === 'SAS') ? 'PAS' : 'TRYOUT';
+          const fallbackDesc = `[TYPE:${pkg.assessmentType}] ${base.description || ''}`.trim();
+          next.assessment_type = fallbackType;
+          next.description = fallbackDesc;
+        }
+        return next;
+      };
+
+      const isMissingVisibilityColErr = (err: { message?: string } | null) =>
+        Boolean(err?.message && (err.message.includes('show_in_student_portal') || err.message.includes('student_visible_grades')));
+      const isConstraintErr = (err: any) =>
+        Boolean(err?.message && (err.message.includes('check constraint') || err?.code === '23514'));
+
       if (existing?.id) {
         pkgId = String(existing.id);
         const { error } = await supabase.from('exam_packages').update(payload).eq('id', pkgId);
         if (error) {
-          if (error.message && (error.message.includes('check constraint') || (error as any).code === '23514')) {
-            const fallbackType = (pkg.assessmentType === 'SAT' || pkg.assessmentType === 'SAS') ? 'PAS' : 'TRYOUT';
-            const fallbackDesc = `[TYPE:${pkg.assessmentType}] ${payload.description || ''}`.trim();
-            const { error: retryErr } = await supabase.from('exam_packages').update({
-              ...payload,
-              assessment_type: fallbackType,
-              description: fallbackDesc
-            }).eq('id', pkgId);
-            if (retryErr) this.log('syncExamPackage update retry error: ' + retryErr.message, 'warn');
+          const stripVis = isMissingVisibilityColErr(error);
+          const legacyType = isConstraintErr(error);
+          if (stripVis || legacyType) {
+            const retryPayload = buildFallbackPayload(payload, stripVis, legacyType);
+            const { error: retryErr } = await supabase.from('exam_packages').update(retryPayload).eq('id', pkgId);
+            if (retryErr && isConstraintErr(retryErr)) {
+              const finalPayload = buildFallbackPayload(payload, true, true);
+              const { error: finalErr } = await supabase.from('exam_packages').update(finalPayload).eq('id', pkgId);
+              if (finalErr) this.log('syncExamPackage update retry error: ' + finalErr.message, 'warn');
+            } else if (retryErr) {
+              this.log('syncExamPackage update retry error: ' + retryErr.message, 'warn');
+            }
           } else {
             this.log('syncExamPackage update error: ' + error.message, 'warn');
           }
@@ -1383,15 +1414,20 @@ class SupabaseDbService {
       } else {
         const { data: inserted, error } = await supabase.from('exam_packages').insert(payload).select('id').single();
         if (error) {
-          if (error.message && (error.message.includes('check constraint') || (error as any).code === '23514')) {
-            const fallbackType = (pkg.assessmentType === 'SAT' || pkg.assessmentType === 'SAS') ? 'PAS' : 'TRYOUT';
-            const fallbackDesc = `[TYPE:${pkg.assessmentType}] ${payload.description || ''}`.trim();
-            const { data: retryData, error: retryErr } = await supabase.from('exam_packages').insert({
-              ...payload,
-              assessment_type: fallbackType,
-              description: fallbackDesc
-            }).select('id').single();
-            if (retryErr) {
+          const stripVis = isMissingVisibilityColErr(error);
+          const legacyType = isConstraintErr(error);
+          if (stripVis || legacyType) {
+            const retryPayload = buildFallbackPayload(payload, stripVis, legacyType);
+            const { data: retryData, error: retryErr } = await supabase.from('exam_packages').insert(retryPayload).select('id').single();
+            if (retryErr && isConstraintErr(retryErr)) {
+              const finalPayload = buildFallbackPayload(payload, true, true);
+              const { data: finalData, error: finalErr } = await supabase.from('exam_packages').insert(finalPayload).select('id').single();
+              if (finalErr) {
+                this.log('syncExamPackage insert retry error: ' + finalErr.message, 'warn');
+              } else if (finalData) {
+                pkgId = String((finalData as any).id);
+              }
+            } else if (retryErr) {
               this.log('syncExamPackage insert retry error: ' + retryErr.message, 'warn');
             } else if (retryData) {
               pkgId = String((retryData as any).id);

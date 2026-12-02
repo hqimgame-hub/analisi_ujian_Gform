@@ -3,7 +3,8 @@ import {
   FolderKanban, Plus, Search, Filter, CheckCircle2, AlertCircle,
   Calendar, School, BookOpen, Link as LinkIcon, ExternalLink,
   Edit2, Trash2, Check, X, ChevronRight, ChevronDown, Sparkles,
-  Clock, FileSpreadsheet, Layers, ShieldCheck, UserCheck, Copy, LogIn, Users
+  Clock, FileSpreadsheet, Layers, ShieldCheck, UserCheck, Copy, LogIn, Users,
+  Eye, EyeOff, AlertTriangle
 } from 'lucide-react';
 import {
   ExamPackage, ExamPackageSubject, ClassRoom, Subject,
@@ -60,6 +61,12 @@ export const ExamPackagesSection: React.FC<ExamPackagesSectionProps> = ({
   const [formDescription, setFormDescription] = useState('');
   const [formTargetClassIds, setFormTargetClassIds] = useState<string[]>([]);
   const [formSubjectIds, setFormSubjectIds] = useState<string[]>([]);
+  const [formShowInStudentPortal, setFormShowInStudentPortal] = useState(true);
+  const [formStudentVisibleGrades, setFormStudentVisibleGrades] = useState<string[]>([]);
+
+  // Quick Orphan Tryout Assignment State
+  const [showOrphanTryoutsPanel, setShowOrphanTryoutsPanel] = useState(false);
+  const [assignTargetByTryout, setAssignTargetByTryout] = useState<Record<string, string>>({});
 
   // Sub-Modal: Quick Input Spreadsheet Link for a Subject inside the package
   const [editingSubjectItem, setEditingSubjectItem] = useState<{
@@ -134,6 +141,21 @@ export const ExamPackagesSection: React.FC<ExamPackagesSectionProps> = ({
     return `${prefix}-${rand}`;
   };
 
+  const getGradesForClassIds = (classIdsList: string[]) =>
+    Array.from(
+      new Set(classes.filter(c => classIdsList.includes(c.id)).map(c => c.gradeLevel))
+    ).sort();
+
+  const syncVisibleGradesForTargetClasses = (prevClassIds: string[], nextClassIds: string[]) => {
+    const prevGrades = new Set(getGradesForClassIds(prevClassIds));
+    const nextGrades = getGradesForClassIds(nextClassIds);
+    setFormStudentVisibleGrades(curr => {
+      const kept = curr.filter(g => nextGrades.includes(g));
+      const newlyAdded = nextGrades.filter(g => !prevGrades.has(g));
+      return Array.from(new Set([...kept, ...newlyAdded])).sort();
+    });
+  };
+
   const handleOpenCreateModal = () => {
     setEditingPackageId(null);
     setFormTitle('');
@@ -145,6 +167,8 @@ export const ExamPackagesSection: React.FC<ExamPackagesSectionProps> = ({
     setFormDescription('');
     setFormTargetClassIds([]);
     setFormSubjectIds(subjects.slice(0, 4).map(s => s.id));
+    setFormShowInStudentPortal(true);
+    setFormStudentVisibleGrades([]);
     setShowPackageModal(true);
   };
 
@@ -159,6 +183,14 @@ export const ExamPackagesSection: React.FC<ExamPackagesSectionProps> = ({
     setFormDescription(pkg.description || '');
     setFormTargetClassIds(pkg.targetClassIds || []);
     setFormSubjectIds(pkg.subjects.map(s => s.subjectId));
+    const pkgGrades =
+      pkg.targetGrades && pkg.targetGrades.length > 0
+        ? pkg.targetGrades
+        : getGradesForClassIds(pkg.targetClassIds || []);
+    setFormShowInStudentPortal(pkg.showInStudentPortal !== false);
+    setFormStudentVisibleGrades(
+      Array.isArray(pkg.studentVisibleGrades) ? pkg.studentVisibleGrades : pkgGrades
+    );
     setShowPackageModal(true);
   };
 
@@ -167,25 +199,31 @@ export const ExamPackagesSection: React.FC<ExamPackagesSectionProps> = ({
     const classIdsInGrade = classes.filter(c => c.gradeLevel === grade).map(c => c.id);
     const allSelected = classIdsInGrade.every(id => formTargetClassIds.includes(id));
 
-    if (allSelected) {
-      setFormTargetClassIds(prev => prev.filter(id => !classIdsInGrade.includes(id)));
-    } else {
-      setFormTargetClassIds(prev => Array.from(new Set([...prev, ...classIdsInGrade])));
-    }
+    const nextClassIds = allSelected
+      ? formTargetClassIds.filter(id => !classIdsInGrade.includes(id))
+      : Array.from(new Set([...formTargetClassIds, ...classIdsInGrade]));
+    setFormTargetClassIds(nextClassIds);
+    syncVisibleGradesForTargetClasses(formTargetClassIds, nextClassIds);
   };
 
   const handleToggleSingleClass = (classId: string) => {
-    setFormTargetClassIds(prev =>
-      prev.includes(classId) ? prev.filter(id => id !== classId) : [...prev, classId]
-    );
+    const nextClassIds = formTargetClassIds.includes(classId)
+      ? formTargetClassIds.filter(id => id !== classId)
+      : [...formTargetClassIds, classId];
+    setFormTargetClassIds(nextClassIds);
+    syncVisibleGradesForTargetClasses(formTargetClassIds, nextClassIds);
   };
 
   const handleSelectAllClasses = () => {
-    if (formTargetClassIds.length === classes.length) {
-      setFormTargetClassIds([]);
-    } else {
-      setFormTargetClassIds(classes.map(c => c.id));
-    }
+    const nextClassIds = formTargetClassIds.length === classes.length ? [] : classes.map(c => c.id);
+    setFormTargetClassIds(nextClassIds);
+    syncVisibleGradesForTargetClasses(formTargetClassIds, nextClassIds);
+  };
+
+  const handleToggleFormVisibleGrade = (grade: string) => {
+    setFormStudentVisibleGrades(prev =>
+      prev.includes(grade) ? prev.filter(g => g !== grade) : [...prev, grade].sort()
+    );
   };
 
   const handleToggleSubject = (subjectId: string) => {
@@ -236,7 +274,13 @@ export const ExamPackagesSection: React.FC<ExamPackagesSectionProps> = ({
           .filter(c => formTargetClassIds.includes(c.id))
           .map(c => c.gradeLevel)
       )
-    );
+    ).sort();
+
+    const filteredVisibleGrades = formStudentVisibleGrades.filter(g => targetGrades.includes(g));
+    const normalizedVisibleGrades =
+      formShowInStudentPortal && targetGrades.length > 0 && targetGrades.every(g => filteredVisibleGrades.includes(g))
+        ? undefined
+        : filteredVisibleGrades;
 
     const now = new Date().toISOString();
 
@@ -274,6 +318,8 @@ export const ExamPackagesSection: React.FC<ExamPackagesSectionProps> = ({
         academicYearId: formAcademicYearId,
         targetGrades,
         targetClassIds: formTargetClassIds,
+        showInStudentPortal: formShowInStudentPortal,
+        studentVisibleGrades: normalizedVisibleGrades,
         startDate: new Date(formStartDate).toISOString(),
         endDate: new Date(formEndDate).toISOString(),
         description: formDescription.trim(),
@@ -307,6 +353,8 @@ export const ExamPackagesSection: React.FC<ExamPackagesSectionProps> = ({
         academicYearId: formAcademicYearId,
         targetGrades,
         targetClassIds: formTargetClassIds,
+        showInStudentPortal: formShowInStudentPortal,
+        studentVisibleGrades: normalizedVisibleGrades,
         startDate: new Date(formStartDate).toISOString(),
         endDate: new Date(formEndDate).toISOString(),
         status: 'ACTIVE',
@@ -321,6 +369,62 @@ export const ExamPackagesSection: React.FC<ExamPackagesSectionProps> = ({
     }
 
     setShowPackageModal(false);
+    refreshData();
+  };
+
+  const handleToggleStudentPortalVisibility = (pkg: ExamPackage) => {
+    const nextShow = pkg.showInStudentPortal === false;
+    const pkgGrades =
+      pkg.targetGrades && pkg.targetGrades.length > 0
+        ? pkg.targetGrades
+        : getGradesForClassIds(pkg.targetClassIds || []);
+    const nextVisibleGrades =
+      nextShow && Array.isArray(pkg.studentVisibleGrades) && pkg.studentVisibleGrades.length === 0
+        ? pkgGrades
+        : pkg.studentVisibleGrades;
+    dbService.updateExamPackageStudentVisibility(pkg.id, nextShow, nextVisibleGrades, currentUser);
+    onShowToast(
+      nextShow
+        ? `Wadah '${pkg.title}' sekarang DITAMPILKAN di Portal Siswa.`
+        : `Wadah '${pkg.title}' sekarang DISEMBUNYIKAN dari Portal Siswa.`
+    );
+    refreshData();
+  };
+
+  const handleTogglePackageVisibleGrade = (pkg: ExamPackage, grade: string) => {
+    const pkgGrades =
+      pkg.targetGrades && pkg.targetGrades.length > 0
+        ? pkg.targetGrades
+        : getGradesForClassIds(pkg.targetClassIds || []);
+    const currentGrades =
+      pkg.showInStudentPortal === false
+        ? []
+        : Array.isArray(pkg.studentVisibleGrades)
+        ? pkg.studentVisibleGrades
+        : pkgGrades;
+
+    const nextGrades = currentGrades.includes(grade)
+      ? currentGrades.filter(g => g !== grade)
+      : [...currentGrades, grade].sort();
+
+    if (nextGrades.length === 0) {
+      dbService.updateExamPackageStudentVisibility(pkg.id, false, [], currentUser);
+      onShowToast(`Wadah '${pkg.title}' disembunyikan dari semua jenjang di Portal Siswa.`);
+    } else {
+      const normalized =
+        pkgGrades.length > 0 && pkgGrades.every(g => nextGrades.includes(g)) ? undefined : nextGrades;
+      dbService.updateExamPackageStudentVisibility(pkg.id, true, normalized, currentUser);
+      onShowToast(`Portal Siswa untuk '${pkg.title}' diatur tampil pada Kelas ${nextGrades.join(', ')}.`);
+    }
+    refreshData();
+  };
+
+  const handleAssignOrphanTryout = (tryoutId: string) => {
+    const targetPkgId = assignTargetByTryout[tryoutId] || packages[0]?.id;
+    if (!targetPkgId) return;
+    const pkg = packages.find(p => p.id === targetPkgId);
+    dbService.assignTryoutToPackage(tryoutId, targetPkgId, currentUser);
+    onShowToast(`Try Out berhasil dimasukkan ke wadah '${pkg?.title || targetPkgId}'.`);
     refreshData();
   };
 
@@ -485,6 +589,156 @@ export const ExamPackagesSection: React.FC<ExamPackagesSectionProps> = ({
         </div>
       </div>
 
+      {/* Ringkasan Pratinjau Portal Siswa per Jenjang & Detektor Try Out di Luar Wadah */}
+      {(() => {
+        const allTryouts = dbService.getTryouts() || [];
+        const orphanTryouts = allTryouts.filter(t => !dbService.resolvePackageForTryout(t));
+
+        return (
+          <div className="space-y-3">
+            {availableGrades.length > 0 && (
+              <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-3xl p-4 shadow-xs space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Eye className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                    <h3 className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                      Pratinjau Wadah yang Tampil di Halaman Siswa per Jenjang
+                    </h3>
+                  </div>
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Atur langsung pada kartu wadah di bawah (Try Out di luar wadah otomatis disembunyikan)
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  {availableGrades.map(grade => {
+                    const classesInGrade = classes.filter(c => c.gradeLevel === grade);
+                    const visiblePkgsForGrade = packages.filter(pkg =>
+                      classesInGrade.some(cls => dbService.isExamPackageVisibleToStudent(pkg, cls.id, grade))
+                    );
+
+                    return (
+                      <div
+                        key={grade}
+                        className={`p-3 rounded-2xl border text-xs space-y-1.5 ${
+                          visiblePkgsForGrade.length === 0
+                            ? 'bg-amber-50/70 dark:bg-amber-950/20 border-amber-200 dark:border-amber-800/60'
+                            : 'bg-slate-50 dark:bg-slate-800/40 border-slate-200 dark:border-slate-800'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between">
+                          <span className="font-bold text-slate-800 dark:text-slate-200">
+                            Siswa Kelas {grade}
+                          </span>
+                          <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                            visiblePkgsForGrade.length > 0
+                              ? 'bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300'
+                              : 'bg-amber-100 dark:bg-amber-950 text-amber-700 dark:text-amber-300'
+                          }`}>
+                            {visiblePkgsForGrade.length} Wadah Tampil
+                          </span>
+                        </div>
+                        {visiblePkgsForGrade.length > 0 ? (
+                          <div className="flex flex-wrap gap-1">
+                            {visiblePkgsForGrade.map(vp => (
+                              <span
+                                key={vp.id}
+                                className="text-[10px] font-semibold px-2 py-0.5 rounded-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 truncate max-w-full"
+                              >
+                                [{vp.assessmentType === 'TRYOUT' ? 'TO' : vp.assessmentType}] {vp.title}
+                              </span>
+                            ))}
+                          </div>
+                        ) : (
+                          <p className="text-[10px] text-amber-700 dark:text-amber-300 font-medium flex items-center gap-1">
+                            <AlertTriangle className="w-3 h-3 shrink-0" />
+                            <span>Tidak ada wadah yang ditampilkan untuk kelas {grade}</span>
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {orphanTryouts.length > 0 && (
+              <div className="bg-amber-50/90 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/70 rounded-3xl p-4 space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="flex items-start sm:items-center gap-2.5">
+                    <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5 sm:mt-0" />
+                    <div>
+                      <p className="text-xs font-bold text-amber-900 dark:text-amber-200">
+                        {orphanTryouts.length} Try Out Belum Masuk ke Wadah
+                      </p>
+                      <p className="text-[11px] text-amber-800/90 dark:text-amber-300/90">
+                        Try Out di luar wadah otomatis disembunyikan di halaman siswa. Masukkan ke wadah yang sesuai agar terkontrol dengan rapi.
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowOrphanTryoutsPanel(prev => !prev)}
+                    className="px-3 py-1.5 bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold rounded-xl transition-colors cursor-pointer shrink-0 self-start sm:self-auto"
+                  >
+                    {showOrphanTryoutsPanel ? 'Tutup Daftar' : 'Masukkan ke Wadah'}
+                  </button>
+                </div>
+
+                {showOrphanTryoutsPanel && (
+                  <div className="space-y-2 pt-2 border-t border-amber-200/80 dark:border-amber-800/60">
+                    {orphanTryouts.map(ot => (
+                      <div
+                        key={ot.id}
+                        className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-white dark:bg-slate-900 p-2.5 rounded-2xl border border-amber-200/80 dark:border-slate-800 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <span className="font-mono text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 mr-2">
+                            {ot.code}
+                          </span>
+                          <span className="font-bold text-slate-800 dark:text-slate-200 truncate">
+                            {ot.title}
+                          </span>
+                        </div>
+
+                        {packages.length > 0 ? (
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <select
+                              value={assignTargetByTryout[ot.id] || packages[0]?.id || ''}
+                              onChange={e =>
+                                setAssignTargetByTryout(prev => ({ ...prev, [ot.id]: e.target.value }))
+                              }
+                              className="px-2.5 py-1.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-[11px] font-semibold text-slate-800 dark:text-slate-200 max-w-[200px]"
+                            >
+                              {packages.map(p => (
+                                <option key={p.id} value={p.id}>
+                                  [{p.assessmentType}] {p.title}
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              onClick={() => handleAssignOrphanTryout(ot.id)}
+                              className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-[11px] font-bold cursor-pointer transition-colors"
+                            >
+                              Masukkan
+                            </button>
+                          </div>
+                        ) : (
+                          <span className="text-[11px] text-amber-700 dark:text-amber-300 italic">
+                            Buat wadah baru terlebih dahulu
+                          </span>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
       {/* Filter and Search Bar */}
       <div className="flex flex-col sm:flex-row items-center justify-between gap-3">
         <div className="relative w-full sm:w-80">
@@ -628,6 +882,90 @@ export const ExamPackagesSection: React.FC<ExamPackagesSectionProps> = ({
                     )}
                   </div>
                 </div>
+
+                {/* Kontrol Visibilitas di Portal Siswa */}
+                {(() => {
+                  const pkgGrades =
+                    pkg.targetGrades && pkg.targetGrades.length > 0
+                      ? pkg.targetGrades
+                      : getGradesForClassIds(pkg.targetClassIds || []);
+                  const isPortalOn = pkg.showInStudentPortal !== false && pkg.status !== 'DRAFT';
+                  const activeVisibleGrades = !isPortalOn
+                    ? []
+                    : Array.isArray(pkg.studentVisibleGrades)
+                    ? pkg.studentVisibleGrades.filter(g => pkgGrades.includes(g))
+                    : pkgGrades;
+                  const effectivelyVisible = isPortalOn && activeVisibleGrades.length > 0;
+
+                  return (
+                    <div
+                      className={`p-2.5 rounded-xl border space-y-2 mb-3 transition-colors ${
+                        effectivelyVisible
+                          ? 'bg-emerald-50/60 dark:bg-emerald-950/20 border-emerald-200/70 dark:border-emerald-800/60'
+                          : 'bg-slate-100/80 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 text-[11px] font-bold">
+                          {effectivelyVisible ? (
+                            <Eye className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                          ) : (
+                            <EyeOff className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
+                          )}
+                          <span className={effectivelyVisible ? 'text-emerald-800 dark:text-emerald-300' : 'text-slate-600 dark:text-slate-400'}>
+                            {pkg.status === 'DRAFT'
+                              ? 'Portal Siswa: Nonaktif (Draft)'
+                              : effectivelyVisible
+                              ? 'Tampil di Portal Siswa'
+                              : 'Disembunyikan dari Siswa'}
+                          </span>
+                        </div>
+
+                        {pkg.status !== 'DRAFT' && (
+                          <button
+                            type="button"
+                            onClick={() => handleToggleStudentPortalVisibility(pkg)}
+                            className={`text-[10px] font-bold px-2 py-0.5 rounded-lg border transition-colors cursor-pointer ${
+                              effectivelyVisible
+                                ? 'bg-white dark:bg-slate-900 text-emerald-700 dark:text-emerald-300 border-emerald-300 dark:border-emerald-700 hover:bg-emerald-100 dark:hover:bg-emerald-950'
+                                : 'bg-indigo-600 text-white border-indigo-600 hover:bg-indigo-500'
+                            }`}
+                            title={effectivelyVisible ? 'Klik untuk menyembunyikan dari siswa' : 'Klik untuk menampilkan ke siswa'}
+                          >
+                            {effectivelyVisible ? 'Sembunyikan' : 'Tampilkan'}
+                          </button>
+                        )}
+                      </div>
+
+                      {pkg.status !== 'DRAFT' && pkgGrades.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1">
+                          <span className="text-[10px] text-slate-500 dark:text-slate-400 mr-0.5">
+                            Jenjang tampil:
+                          </span>
+                          {pkgGrades.map(grade => {
+                            const isGradeShown = effectivelyVisible && activeVisibleGrades.includes(grade);
+                            return (
+                              <button
+                                key={grade}
+                                type="button"
+                                onClick={() => handleTogglePackageVisibleGrade(pkg, grade)}
+                                className={`text-[10px] font-bold px-2 py-0.5 rounded-md border transition-colors cursor-pointer flex items-center gap-1 ${
+                                  isGradeShown
+                                    ? 'bg-emerald-600 text-white border-emerald-600'
+                                    : 'bg-white dark:bg-slate-900 text-slate-500 dark:text-slate-400 border-slate-200 dark:border-slate-700 hover:border-indigo-400'
+                                }`}
+                                title={`Klik untuk ${isGradeShown ? 'menyembunyikan' : 'menampilkan'} wadah ini bagi siswa Kelas ${grade}`}
+                              >
+                                {isGradeShown && <Check className="w-2.5 h-2.5" />}
+                                <span>Kls {grade}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {/* Spreadsheet Progress Indicator */}
                 <div className="space-y-1.5 mb-4">
@@ -1313,6 +1651,76 @@ export const ExamPackagesSection: React.FC<ExamPackagesSectionProps> = ({
                   })}
                 </div>
               </div>
+
+              {/* Row 3.5: Visibilitas Portal Siswa (Pilih Jenjang yang Boleh Melihat Wadah Ini) */}
+              {(() => {
+                const selectedGrades = getGradesForClassIds(formTargetClassIds);
+                return (
+                  <div className="space-y-2.5 p-3 bg-emerald-50/50 dark:bg-emerald-950/20 border border-emerald-200/70 dark:border-emerald-900/60 rounded-2xl">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div>
+                        <span className="font-bold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                          {formShowInStudentPortal ? (
+                            <Eye className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                          ) : (
+                            <EyeOff className="w-4 h-4 text-slate-500" />
+                          )}
+                          <span>Tampilan di Halaman Siswa (Portal Siswa)</span>
+                        </span>
+                        <span className="text-[11px] text-slate-500 block mt-0.5">
+                          Atur apakah wadah ini tampil ke siswa dan jenjang mana saja yang diizinkan melihatnya. Guru &amp; Admin tetap bisa mengakses penuh.
+                        </span>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => setFormShowInStudentPortal(prev => !prev)}
+                        className={`px-3 py-1.5 rounded-xl text-[11px] font-bold border transition-colors cursor-pointer shrink-0 self-start sm:self-auto ${
+                          formShowInStudentPortal
+                            ? 'bg-emerald-600 text-white border-emerald-600'
+                            : 'bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700'
+                        }`}
+                      >
+                        {formShowInStudentPortal ? 'Tampil di Siswa: AKTIF' : 'Disembunyikan dari Siswa'}
+                      </button>
+                    </div>
+
+                    {formShowInStudentPortal && (
+                      <div className="pt-1 space-y-1.5">
+                        <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-300 block">
+                          Pilih Jenjang yang Boleh Melihat Wadah Ini di Portal Siswa:
+                        </span>
+                        {selectedGrades.length > 0 ? (
+                          <div className="flex flex-wrap gap-2">
+                            {selectedGrades.map(grade => {
+                              const isShown = formStudentVisibleGrades.includes(grade);
+                              return (
+                                <button
+                                  key={grade}
+                                  type="button"
+                                  onClick={() => handleToggleFormVisibleGrade(grade)}
+                                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold border transition-colors cursor-pointer ${
+                                    isShown
+                                      ? 'bg-emerald-600 text-white border-emerald-600 shadow-2xs'
+                                      : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-700 hover:border-emerald-400'
+                                  }`}
+                                >
+                                  {isShown ? <Check className="w-3.5 h-3.5" /> : <X className="w-3.5 h-3.5 opacity-50" />}
+                                  <span>Kelas {grade}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <p className="text-[11px] text-slate-400 italic">
+                            Pilih minimal 1 kelas target di atas untuk mengatur jenjang yang tampil di Portal Siswa.
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {/* Row 4: Pilihan Mata Pelajaran */}
               <div className="space-y-2 p-3 bg-slate-50 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-700 rounded-2xl">

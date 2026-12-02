@@ -10946,8 +10946,8 @@ export const GuruAppPage: React.FC<GuruAppPageProps> = ({ currentUser: initialUs
                     </option>
                   ))}
                 </select>
-                <p className="text-[10px] text-slate-400 mt-1.5 leading-relaxed">
-                  Memasukkan tryout ke wadah memastikan data terkelompok dan terhubung langsung ke laporan wali kelas.
+                <p className="text-[10px] text-amber-600 dark:text-amber-400 mt-1.5 leading-relaxed font-medium">
+                  Disarankan memasukkan tryout ke dalam Wadah agar terhubung ke laporan wali kelas dan dapat ditampilkan di Portal Siswa (tryout tanpa wadah otomatis disembunyikan dari siswa).
                 </p>
               </div>
 
