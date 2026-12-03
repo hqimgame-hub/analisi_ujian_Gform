@@ -492,14 +492,20 @@ export class ExportService {
     doc.setFillColor(79, 70, 229); // Indigo Accent #4F46E5
     doc.rect(0, 28, pageWidth, 2, 'F');
 
-    // Gambar Logo Sekolah jika ada
+    // Gambar Logo Sekolah jika ada (dukung WebP, JPEG, dan PNG)
     const hasLogo = !!schoolInfo.logoUrl && schoolInfo.logoUrl.startsWith('data:image');
     let textKopX = leftMargin;
     if (hasLogo) {
       try {
+        const logoUrl = schoolInfo.logoUrl!;
+        const imgFormat = logoUrl.startsWith('data:image/webp')
+          ? 'WEBP'
+          : (logoUrl.startsWith('data:image/jpeg') || logoUrl.startsWith('data:image/jpg'))
+            ? 'JPEG'
+            : 'PNG';
         doc.setFillColor(255, 255, 255);
         doc.roundedRect(leftMargin, 4, 20, 20, 2.5, 2.5, 'F');
-        doc.addImage(schoolInfo.logoUrl!, 'PNG', leftMargin + 1, 5, 18, 18);
+        doc.addImage(logoUrl, imgFormat, leftMargin + 1, 5, 18, 18);
         textKopX = leftMargin + 24;
       } catch (err) {
         // Fallback jika format image gagal dimuat

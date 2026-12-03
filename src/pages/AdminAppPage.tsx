@@ -156,10 +156,11 @@ export const AdminAppPage: React.FC<AdminAppPageProps> = ({ currentUser, onNavig
 
     const reader = new FileReader();
     reader.onload = (ev) => {
+      const rawDataUrl = ev.target?.result as string;
       const img = document.createElement('img');
       img.onload = () => {
         const canvas = document.createElement('canvas');
-        const maxDim = 320;
+        const maxDim = 192;
         let width = img.width;
         let height = img.height;
 
@@ -179,13 +180,30 @@ export const AdminAppPage: React.FC<AdminAppPageProps> = ({ currentUser, onNavig
         canvas.height = height;
         const ctx = canvas.getContext('2d');
         if (ctx) {
+          ctx.clearRect(0, 0, width, height);
           ctx.drawImage(img, 0, 0, width, height);
-          const compressed = canvas.toDataURL('image/png');
+          let compressed = canvas.toDataURL('image/webp', 0.85);
+          // Jika browser tidak mendukung encoding WebP, gunakan PNG hasil resize
+          if (!compressed.startsWith('data:image/webp')) {
+            compressed = canvas.toDataURL('image/png');
+          }
+          // Jika file asal sudah WebP kecil dan dimensinya <= maxDim, pilih yang paling kecil ukurannya
+          if (
+            file.type === 'image/webp' &&
+            img.width <= maxDim &&
+            img.height <= maxDim &&
+            rawDataUrl &&
+            rawDataUrl.length < compressed.length
+          ) {
+            compressed = rawDataUrl;
+          }
+          const sizeKb = Math.max(1, Math.round(compressed.length / 1024));
+          const fmtLabel = compressed.startsWith('data:image/webp') ? 'WebP' : 'PNG';
           setSchoolLogoUrl(compressed);
-          triggerToast('Logo berhasil dipilih. Klik "Simpan Perubahan Informasi Sekolah" untuk menerapkan.');
+          triggerToast(`Logo berhasil dikompresi (${fmtLabel} ~${sizeKb} KB). Klik "Simpan Perubahan Informasi Sekolah" untuk menerapkan.`);
         }
       };
-      img.src = ev.target?.result as string;
+      img.src = rawDataUrl;
     };
     reader.readAsDataURL(file);
   };
@@ -2272,7 +2290,7 @@ export const AdminAppPage: React.FC<AdminAppPageProps> = ({ currentUser, onNavig
                       )}
 
                       <span className="text-[10px] text-slate-400 font-mono">
-                        Disarankan PNG transparan, rasio 1:1, maks 2 MB.
+                        Otomatis dikompresi ke WebP hemat kuota (maks 192px), rasio 1:1.
                       </span>
                     </div>
                   </div>
