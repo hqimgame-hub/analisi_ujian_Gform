@@ -31,8 +31,16 @@ import {
 import {
   ProductionValidationService, ProductionValidationSuiteResult
 } from './productionValidation';
-import { sdb } from './supabaseDb';
+import { sdb, CloudSyncScope, SupabaseCoreState, getTablesForScope } from './supabaseDb';
 import { generateUuid, isValidUuid } from '../utils/idUtils';
+
+export interface PullCloudOptions {
+  pushUnsynced?: boolean;
+  force?: boolean;
+  scope?: CloudSyncScope;
+  studentId?: string;
+  tables?: string[];
+}
 
 const STORAGE_KEY = 'school_tryout_analytics_db_v1';
 const SCHOOL_PROFILE_CACHE_KEY = 'wikan_school_profile_cache_v1';
@@ -84,6 +92,11 @@ export class DatabaseService {
   private syncSubscribersCount = 0;
   private isPullingCloud = false;
   private isPushingCloud = false;
+  private activePullPromise: Promise<void> | null = null;
+  private lastPullAt = 0;
+  private loadedScope: CloudSyncScope | null = null;
+  private loadedStudentId: string | undefined = undefined;
+  private pendingRealtimeTables = new Set<string>();
   private realtimeDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingTryoutIds = new Set<string>();
   private pendingPackageIds = new Set<string>();
@@ -389,94 +402,163 @@ export class DatabaseService {
   }
 
   /**
+   * Menentukan scope sinkronisasi cloud berdasarkan rute halaman aktif
+   * agar tidak mengunduh data berat (seperti ribuan baris answers) saat tidak dibutuhkan.
+   */
+  public getActiveSyncScope(): { scope: CloudSyncScope; studentId?: string } {
+    if (typeof window === 'undefined') return { scope: 'STAFF' };
+    let clean = window.location.pathname.split('?')[0].split('#')[0];
+    if (clean.endsWith('/') && clean.length > 1) clean = clean.slice(0, -1);
+
+    if (clean === '/rekap') {
+      return { scope: 'MONITORING' };
+    }
+    if (clean === '/hasil') {
+      const verifiedId = sessionStorage.getItem('verified_student_id') || undefined;
+      if (verifiedId) {
+        return { scope: 'STUDENT', studentId: verifiedId };
+      }
+      return { scope: 'PUBLIC_AUTH' };
+    }
+    if (clean === '/admin' || clean === '/guru' || clean === '/wali-kelas') {
+      return { scope: 'STAFF' };
+    }
+    return { scope: 'PUBLIC_AUTH' };
+  }
+
+  private needsScopeUpgrade(targetScope: CloudSyncScope, targetStudentId?: string): boolean {
+    if (!this.loadedScope) return true;
+    if (this.loadedScope === 'STAFF') return false;
+    if (targetScope === 'STAFF') return true;
+    if (targetScope === 'MONITORING') {
+      return this.loadedScope === 'PUBLIC_AUTH' || this.loadedScope === 'STUDENT';
+    }
+    if (targetScope === 'STUDENT') {
+      if (!targetStudentId) return false;
+      return this.loadedScope !== 'STUDENT' || this.loadedStudentId !== targetStudentId;
+    }
+    return false;
+  }
+
+  /**
+   * Pastikan data untuk rute aktif sudah ditarik dari cloud (dipanggil saat pindah halaman).
+   */
+  public async syncForCurrentRoute(): Promise<void> {
+    if (!sdb.isAvailable()) return;
+    const { scope, studentId } = this.getActiveSyncScope();
+    if (this.needsScopeUpgrade(scope, studentId)) {
+      await this.pullFromCloud({ scope, studentId, force: true });
+    }
+  }
+
+  /**
    * Async: Initialize Supabase sync.
    * Cerdas & Otomatis:
-   * - Jika cloud sudah ada data (dari perangkat lain), langsung sinkronkan secara otoritatif ke perangkat ini.
-   * - Jika di perangkat ini terdapat nilai ujian (scores) pada tryout aktif yang belum masuk ke cloud, otomatis dorong ke Supabase.
+   * - Hanya menarik data sesuai scope rute aktif (mencegah double-fetch & egress berlebih).
+   * - Berbagi single-flight lock dengan pullFromCloud() agar tidak terjadi tarikan ganda saat boot.
    */
   private async initSupabaseSync(): Promise<void> {
     if (!sdb.isAvailable()) return;
 
     this.supabaseSyncEnabled = true;
 
-    // Prioritas #1: Tarik Profil Sekolah secepat kilat (~50-100ms) secara independen
-    // agar logo dan nama sekolah langsung terupdate tanpa perlu menunggu unduhan ribuan baris jawaban & skor.
-    sdb.fetchSchoolProfile().then(cloudProfile => {
-      if (cloudProfile) {
-        this.applySchoolProfile(cloudProfile);
-      }
-    }).catch(err => {
-      console.warn('[DB] Gagal sinkronisasi cepat profil sekolah:', err);
-    });
+    const runInit = async () => {
+      this.isPullingCloud = true;
+      try {
+        const { scope, studentId } = this.getActiveSyncScope();
+        let fetchedProfileOk = false;
 
-    try {
-      console.info('[DB] Supabase aktif — memeriksa sinkronisasi cloud...');
-      const cloudState = await sdb.fetchCoreState();
-
-      if (cloudState) {
-        // 1. Sinkronkan data dari cloud ke perangkat ini (termasuk rekonsiliasi tryout yang sudah dihapus di cloud)
-        const hadChanges = this.mergeCloudState(cloudState);
-        if (hadChanges) {
-          this.persistState();
-          this.rebuildIndexes();
-          this.notifyListeners();
-          console.info('[DB] Sinkronisasi otomatis: data perangkat ini telah diselaraskan dengan cloud.');
+        // Prioritas #1: Tarik Profil Sekolah cepat pada saat boot
+        try {
+          const cloudProfile = await sdb.fetchSchoolProfile();
+          if (cloudProfile) {
+            this.applySchoolProfile(cloudProfile);
+            fetchedProfileOk = true;
+          }
+        } catch (err) {
+          console.warn('[DB] Gagal sinkronisasi cepat profil sekolah:', err);
         }
 
-        // 2. Dorong nilai (scores & responses) lokal yang belum masuk ke Supabase untuk tryout yang masih aktif di cloud
-        const validCloudTryoutIds = new Set((cloudState.tryouts || []).map(ct => ct.id));
-        const cloudScoreKeys = new Set(
-          (cloudState.scores || []).map(cs => `${cs.tryoutId}_${cs.studentId}`)
-        );
-        const unsyncedScores = (this.state.scores || []).filter(s => {
-          if (!validCloudTryoutIds.has(s.tryoutId)) return false;
-          return !cloudScoreKeys.has(`${s.tryoutId}_${s.studentId}`);
+        console.info(`[DB] Supabase aktif — memeriksa sinkronisasi cloud [scope: ${scope}]...`);
+        const cloudState = await sdb.fetchCoreState({
+          scope,
+          studentId,
+          skipSchoolProfile: fetchedProfileOk,
         });
 
-        if (unsyncedScores.length > 0) {
-          console.info(`[DB] Menyinkronkan delta ${unsyncedScores.length} nilai siswa baru yang belum masuk cloud ke Supabase...`);
-          this.isPushingCloud = true;
-          try {
-            const tryoutIdsWithUnsyncedScores = Array.from(new Set(unsyncedScores.map(s => s.tryoutId)));
-            for (const toId of tryoutIdsWithUnsyncedScores) {
-              const toUnsyncedScores = unsyncedScores.filter(s => s.tryoutId === toId);
-              const unsyncedStudentIds = new Set(toUnsyncedScores.map(s => s.studentId));
-              const toUnsyncedResponses = (this.state.responses || []).filter(
-                r => r.tryoutId === toId && unsyncedStudentIds.has(r.studentId)
-              );
-              await sdb.syncResponsesAndScores(toId, toUnsyncedResponses, toUnsyncedScores);
+        if (cloudState) {
+          const hadChanges = this.mergeCloudState(cloudState);
+          if (hadChanges) {
+            this.persistState();
+            this.rebuildIndexes();
+            this.notifyListeners();
+            console.info('[DB] Sinkronisasi otomatis: data perangkat ini telah diselaraskan dengan cloud.');
+          }
+          this.loadedScope = scope;
+          this.loadedStudentId = studentId;
+          this.lastPullAt = Date.now();
+
+          // Push delta lokal ke cloud hanya dilakukan jika berada di rute STAFF (Guru/Admin/Walas)
+          if (scope === 'STAFF') {
+            const validCloudTryoutIds = new Set((cloudState.tryouts || []).map(ct => ct.id));
+            const cloudScoreKeys = new Set(
+              (cloudState.scores || []).map(cs => `${cs.tryoutId}_${cs.studentId}`)
+            );
+            const unsyncedScores = (this.state.scores || []).filter(s => {
+              if (!validCloudTryoutIds.has(s.tryoutId)) return false;
+              return !cloudScoreKeys.has(`${s.tryoutId}_${s.studentId}`);
+            });
+
+            if (unsyncedScores.length > 0) {
+              console.info(`[DB] Menyinkronkan delta ${unsyncedScores.length} nilai siswa baru yang belum masuk cloud ke Supabase...`);
+              this.isPushingCloud = true;
+              try {
+                const tryoutIdsWithUnsyncedScores = Array.from(new Set(unsyncedScores.map(s => s.tryoutId)));
+                for (const toId of tryoutIdsWithUnsyncedScores) {
+                  const toUnsyncedScores = unsyncedScores.filter(s => s.tryoutId === toId);
+                  const unsyncedStudentIds = new Set(toUnsyncedScores.map(s => s.studentId));
+                  const toUnsyncedResponses = (this.state.responses || []).filter(
+                    r => r.tryoutId === toId && unsyncedStudentIds.has(r.studentId)
+                  );
+                  await sdb.syncResponsesAndScores(toId, toUnsyncedResponses, toUnsyncedScores);
+                }
+              } finally {
+                this.isPushingCloud = false;
+              }
             }
-          } finally {
-            this.isPushingCloud = false;
-          }
-        }
 
-        // 3. Dorong pembahasan (explanations) lokal yang belum masuk ke Supabase
-        const cloudExpKeys = new Set(
-          (cloudState.explanations || []).map(ce => ce.id)
-        );
-        const deletedExps = this.getDeletedExplanationIdentifiers();
-        const unsyncedExplanations = (this.state.explanations || []).filter(
-          e => !cloudExpKeys.has(e.id) && !deletedExps.has((e.id || '').toLowerCase().trim())
-        );
-        if (unsyncedExplanations.length > 0) {
-          console.info(`[DB] Menyinkronkan delta ${unsyncedExplanations.length} pembahasan lokal ke Supabase...`);
-          for (const exp of unsyncedExplanations) {
-            await sdb.syncExplanation(exp);
+            const cloudExpKeys = new Set(
+              (cloudState.explanations || []).map(ce => ce.id)
+            );
+            const deletedExps = this.getDeletedExplanationIdentifiers();
+            const unsyncedExplanations = (this.state.explanations || []).filter(
+              e => !cloudExpKeys.has(e.id) && !deletedExps.has((e.id || '').toLowerCase().trim())
+            );
+            if (unsyncedExplanations.length > 0) {
+              console.info(`[DB] Menyinkronkan delta ${unsyncedExplanations.length} pembahasan lokal ke Supabase...`);
+              for (const exp of unsyncedExplanations) {
+                await sdb.syncExplanation(exp);
+              }
+            }
           }
+        } else if (scope === 'STAFF') {
+          // Jika cloud masih kosong saat dibuka oleh Staff, unggah data awal
+          console.info('[DB] Cloud masih kosong — otomatis menyinkronkan data awal ke cloud di latar belakang...');
+          this.exportToSupabase().catch(e => {
+            console.warn('[DB] Auto-sync initial data to cloud failed:', e);
+          });
         }
-      } else {
-        // Jika cloud masih kosong, otomatis unggah data awal ke cloud di latar belakang!
-        console.info('[DB] Cloud masih kosong — otomatis menyinkronkan data awal ke cloud di latar belakang...');
-        this.exportToSupabase().catch(e => {
-          console.warn('[DB] Auto-sync initial data to cloud failed:', e);
-        });
+      } catch (err) {
+        console.warn('[DB] Supabase init sync failed, menggunakan data lokal:', err);
+      } finally {
+        this.isPullingCloud = false;
+        this.activePullPromise = null;
+        this.supabaseInitDone = true;
       }
-    } catch (err) {
-      console.warn('[DB] Supabase init sync failed, menggunakan data lokal:', err);
-    }
+    };
 
-    this.supabaseInitDone = true;
+    this.activePullPromise = runInit();
+    await this.activePullPromise;
   }
 
   /**
@@ -762,208 +844,201 @@ export class DatabaseService {
   /**
    * Merge cloud state into local state, avoiding duplicate entries.
    */
-  private mergeCloudState(cloud: {
-    users: User[];
-    teachers: Teacher[];
-    students: Student[];
-    classes: ClassRoom[];
-    academicYears: AcademicYear[];
-    subjects: Subject[];
-    materials?: Material[];
-    competencies?: Competency[];
-    questions?: Question[];
-    answers?: Answer[];
-    examPackages?: ExamPackage[];
-    tryouts?: Tryout[];
-    schoolProfile?: SchoolProfile;
-    responses?: Response[];
-    scores?: Score[];
-    explanations?: Explanation[];
-  }, reconcileScoresAndResponses = true): boolean {
+  private mergeCloudState(cloud: SupabaseCoreState, reconcileScoresAndResponses = true): boolean {
     let changed = false;
 
     // Merge users (by email) — update existing too
-    cloud.users.forEach(cloudUser => {
-      const idx = this.state.users.findIndex(u => u.email.toLowerCase() === cloudUser.email.toLowerCase());
-      if (idx === -1) {
-        this.state.users.push(cloudUser);
-        changed = true;
-      } else {
-        // Update role/name/password if changed remotely
-        const local = this.state.users[idx];
-        const passChanged = (!local.password && cloudUser.password) || (cloudUser.password && local.password !== cloudUser.password);
-        if (local.role !== cloudUser.role || local.name !== cloudUser.name || passChanged) {
-          this.state.users[idx] = {
-            ...local,
-            role: cloudUser.role,
-            name: cloudUser.name,
-            password: cloudUser.password || local.password,
-          };
+    if (Array.isArray(cloud.users)) {
+      cloud.users.forEach(cloudUser => {
+        const idx = this.state.users.findIndex(u => u.email.toLowerCase() === cloudUser.email.toLowerCase());
+        if (idx === -1) {
+          this.state.users.push(cloudUser);
           changed = true;
+        } else {
+          // Update role/name/password if changed remotely
+          const local = this.state.users[idx];
+          const passChanged = (!local.password && cloudUser.password) || (cloudUser.password && local.password !== cloudUser.password);
+          if (local.role !== cloudUser.role || local.name !== cloudUser.name || passChanged) {
+            this.state.users[idx] = {
+              ...local,
+              role: cloudUser.role,
+              name: cloudUser.name,
+              password: cloudUser.password || local.password,
+            };
+            changed = true;
+          }
         }
-      }
-    });
+      });
+    }
 
     // Merge academic years (by yearLabel+semester)
-    cloud.academicYears.forEach(cloudAy => {
-      const exists = this.state.academicYears.some(
-        ay => ay.yearLabel === cloudAy.yearLabel && ay.semester === cloudAy.semester
-      );
-      if (!exists) { this.state.academicYears.push(cloudAy); changed = true; }
-    });
+    if (Array.isArray(cloud.academicYears)) {
+      cloud.academicYears.forEach(cloudAy => {
+        const exists = this.state.academicYears.some(
+          ay => ay.yearLabel === cloudAy.yearLabel && ay.semester === cloudAy.semester
+        );
+        if (!exists) { this.state.academicYears.push(cloudAy); changed = true; }
+      });
+    }
 
     // Merge subjects (by code) — update name/category/id if changed & remap references
-    const deletedSubjCodes = this.getDeletedSubjectCodes();
-    const validCloudSubjects = (cloud.subjects || []).filter(cs => {
-      const codeKey = (cs.code || '').toLowerCase().trim();
-      if (deletedSubjCodes.has(codeKey)) {
-        // Jika di cloud masih tersisa mapel yang sudah ditandai hapus (seperti BIND), bersihkan dari cloud
-        if (this.supabaseSyncEnabled && cs.code) {
-          sdb.removeSubjectByCode(cs.code).catch(() => {});
-        }
-        return false;
-      }
-      return true;
-    });
-
-    validCloudSubjects.forEach(cloudSub => {
-      const idx = this.state.subjects.findIndex(
-        s => (s.code || '').toLowerCase().trim() === (cloudSub.code || '').toLowerCase().trim()
-      );
-      if (idx === -1) {
-        this.state.subjects.push(cloudSub);
-        changed = true;
-      } else {
-        const local = this.state.subjects[idx];
-        const oldSubId = local.id;
-        const idDiff = Boolean(cloudSub.id && oldSubId !== cloudSub.id);
-        if (
-          local.name !== cloudSub.name ||
-          local.category !== cloudSub.category ||
-          local.passingGrade !== cloudSub.passingGrade ||
-          idDiff
-        ) {
-          this.state.subjects[idx] = { ...local, ...cloudSub };
-          if (idDiff) {
-            (this.state.tryouts || []).forEach(t => {
-              if (t.subjectId === oldSubId) t.subjectId = cloudSub.id;
-              if (t.externalSubjectIds && t.externalSubjectIds.includes(oldSubId)) {
-                t.externalSubjectIds = t.externalSubjectIds.map(sid => sid === oldSubId ? cloudSub.id : sid);
-              }
-            });
-            (this.state.teachers || []).forEach(tch => {
-              if (tch.subjectPermissions && tch.subjectPermissions.includes(oldSubId)) {
-                tch.subjectPermissions = tch.subjectPermissions.map(sid => sid === oldSubId ? cloudSub.id : sid);
-              }
-            });
-            (this.state.questions || []).forEach(q => {
-              if (q.subjectId === oldSubId) q.subjectId = cloudSub.id;
-            });
-            (this.state.materials || []).forEach(m => {
-              if (m.subjectId === oldSubId) m.subjectId = cloudSub.id;
-            });
-            (this.state.competencies || []).forEach(c => {
-              if (c.subjectId === oldSubId) c.subjectId = cloudSub.id;
-            });
-            (this.state.scores || []).forEach(sc => {
-              if (sc.subjectScores && sc.subjectScores[oldSubId] !== undefined) {
-                sc.subjectScores[cloudSub.id] = sc.subjectScores[oldSubId];
-                delete sc.subjectScores[oldSubId];
-              }
-            });
+    if (Array.isArray(cloud.subjects)) {
+      const deletedSubjCodes = this.getDeletedSubjectCodes();
+      const validCloudSubjects = cloud.subjects.filter(cs => {
+        const codeKey = (cs.code || '').toLowerCase().trim();
+        if (deletedSubjCodes.has(codeKey)) {
+          // Jika di cloud masih tersisa mapel yang sudah ditandai hapus (seperti BIND), bersihkan dari cloud
+          if (this.supabaseSyncEnabled && cs.code) {
+            sdb.removeSubjectByCode(cs.code).catch(() => {});
           }
-          changed = true;
-        }
-      }
-    });
-
-    // Reconcile deleted subjects: hapus dari state lokal jika mapel sudah dihapus di Supabase atau masuk tombstone
-    if (this.supabaseInitDone || validCloudSubjects.length > 0 || (cloud.students && cloud.students.length > 0)) {
-      const cloudSubjCodes = new Set(validCloudSubjects.map(s => (s.code || '').toLowerCase().trim()));
-      const removedSubjIds: string[] = [];
-      const removedSubjCodes: string[] = [];
-      const beforeSubjCount = this.state.subjects.length;
-
-      this.state.subjects = this.state.subjects.filter(s => {
-        const codeKey = (s.code || '').toLowerCase().trim();
-        if (deletedSubjCodes.has(codeKey) || (validCloudSubjects.length > 0 && !cloudSubjCodes.has(codeKey))) {
-          removedSubjIds.push(s.id);
-          if (s.code) removedSubjCodes.push(s.code);
           return false;
         }
         return true;
       });
 
-      if (this.state.subjects.length !== beforeSubjCount) {
-        this.purgeSubjectReferences(removedSubjIds, removedSubjCodes);
-        changed = true;
+      validCloudSubjects.forEach(cloudSub => {
+        const idx = this.state.subjects.findIndex(
+          s => (s.code || '').toLowerCase().trim() === (cloudSub.code || '').toLowerCase().trim()
+        );
+        if (idx === -1) {
+          this.state.subjects.push(cloudSub);
+          changed = true;
+        } else {
+          const local = this.state.subjects[idx];
+          const oldSubId = local.id;
+          const idDiff = Boolean(cloudSub.id && oldSubId !== cloudSub.id);
+          if (
+            local.name !== cloudSub.name ||
+            local.category !== cloudSub.category ||
+            local.passingGrade !== cloudSub.passingGrade ||
+            idDiff
+          ) {
+            this.state.subjects[idx] = { ...local, ...cloudSub };
+            if (idDiff) {
+              (this.state.tryouts || []).forEach(t => {
+                if (t.subjectId === oldSubId) t.subjectId = cloudSub.id;
+                if (t.externalSubjectIds && t.externalSubjectIds.includes(oldSubId)) {
+                  t.externalSubjectIds = t.externalSubjectIds.map(sid => sid === oldSubId ? cloudSub.id : sid);
+                }
+              });
+              (this.state.teachers || []).forEach(tch => {
+                if (tch.subjectPermissions && tch.subjectPermissions.includes(oldSubId)) {
+                  tch.subjectPermissions = tch.subjectPermissions.map(sid => sid === oldSubId ? cloudSub.id : sid);
+                }
+              });
+              (this.state.questions || []).forEach(q => {
+                if (q.subjectId === oldSubId) q.subjectId = cloudSub.id;
+              });
+              (this.state.materials || []).forEach(m => {
+                if (m.subjectId === oldSubId) m.subjectId = cloudSub.id;
+              });
+              (this.state.competencies || []).forEach(c => {
+                if (c.subjectId === oldSubId) c.subjectId = cloudSub.id;
+              });
+              (this.state.scores || []).forEach(sc => {
+                if (sc.subjectScores && sc.subjectScores[oldSubId] !== undefined) {
+                  sc.subjectScores[cloudSub.id] = sc.subjectScores[oldSubId];
+                  delete sc.subjectScores[oldSubId];
+                }
+              });
+            }
+            changed = true;
+          }
+        }
+      });
+
+      // Reconcile deleted subjects: hapus dari state lokal jika mapel sudah dihapus di Supabase atau masuk tombstone
+      if (this.supabaseInitDone || validCloudSubjects.length > 0 || (cloud.students && cloud.students.length > 0)) {
+        const cloudSubjCodes = new Set(validCloudSubjects.map(s => (s.code || '').toLowerCase().trim()));
+        const removedSubjIds: string[] = [];
+        const removedSubjCodes: string[] = [];
+        const beforeSubjCount = this.state.subjects.length;
+
+        this.state.subjects = this.state.subjects.filter(s => {
+          const codeKey = (s.code || '').toLowerCase().trim();
+          if (deletedSubjCodes.has(codeKey) || (validCloudSubjects.length > 0 && !cloudSubjCodes.has(codeKey))) {
+            removedSubjIds.push(s.id);
+            if (s.code) removedSubjCodes.push(s.code);
+            return false;
+          }
+          return true;
+        });
+
+        if (this.state.subjects.length !== beforeSubjCount) {
+          this.purgeSubjectReferences(removedSubjIds, removedSubjCodes);
+          changed = true;
+        }
       }
     }
 
     // Merge classes (by name)
-    cloud.classes.forEach(cloudCls => {
-      const idx = this.state.classes.findIndex(c => c.name.toLowerCase() === cloudCls.name.toLowerCase());
-      if (idx === -1) {
-        this.state.classes.push(cloudCls);
-        changed = true;
-      } else {
-        const local = this.state.classes[idx];
-        const oldId = local.id;
-        const idDiff = local.id !== cloudCls.id;
-        const teacherDiff = local.homeRoomTeacherId !== cloudCls.homeRoomTeacherId && cloudCls.homeRoomTeacherId !== undefined;
-        const gradeDiff = local.gradeLevel !== cloudCls.gradeLevel;
-
-        if (idDiff || teacherDiff || gradeDiff) {
-          this.state.classes[idx] = {
-            ...local,
-            ...cloudCls,
-            homeRoomTeacherId: cloudCls.homeRoomTeacherId !== undefined ? cloudCls.homeRoomTeacherId : local.homeRoomTeacherId,
-          };
-          if (idDiff) {
-            this.state.students.forEach(st => {
-              if (st.classId === oldId) st.classId = cloudCls.id;
-            });
-          }
+    if (Array.isArray(cloud.classes)) {
+      cloud.classes.forEach(cloudCls => {
+        const idx = this.state.classes.findIndex(c => c.name.toLowerCase() === cloudCls.name.toLowerCase());
+        if (idx === -1) {
+          this.state.classes.push(cloudCls);
           changed = true;
+        } else {
+          const local = this.state.classes[idx];
+          const oldId = local.id;
+          const idDiff = local.id !== cloudCls.id;
+          const teacherDiff = local.homeRoomTeacherId !== cloudCls.homeRoomTeacherId && cloudCls.homeRoomTeacherId !== undefined;
+          const gradeDiff = local.gradeLevel !== cloudCls.gradeLevel;
+
+          if (idDiff || teacherDiff || gradeDiff) {
+            this.state.classes[idx] = {
+              ...local,
+              ...cloudCls,
+              homeRoomTeacherId: cloudCls.homeRoomTeacherId !== undefined ? cloudCls.homeRoomTeacherId : local.homeRoomTeacherId,
+            };
+            if (idDiff) {
+              this.state.students.forEach(st => {
+                if (st.classId === oldId) st.classId = cloudCls.id;
+              });
+            }
+            changed = true;
+          }
         }
-      }
-    });
+      });
+    }
 
     // Merge teachers (by nip) — update name/email/permissions/wali kelas if changed
-    cloud.teachers.forEach(cloudTeacher => {
-      const idx = this.state.teachers.findIndex(t => t.nip === cloudTeacher.nip);
-      if (idx === -1) {
-        this.state.teachers.push(cloudTeacher);
-        changed = true;
-      } else {
-        const local = this.state.teachers[idx];
-        const remoteSubs = JSON.stringify(cloudTeacher.subjectPermissions || []);
-        const localSubs = JSON.stringify(local.subjectPermissions || []);
-        const remoteClasses = JSON.stringify(cloudTeacher.classPermissions || []);
-        const localClasses = JSON.stringify(local.classPermissions || []);
-        const waliDiff =
-          local.isWaliKelas !== cloudTeacher.isWaliKelas ||
-          (cloudTeacher.homeRoomClassId && local.homeRoomClassId !== cloudTeacher.homeRoomClassId);
-
-        if (
-          local.name !== cloudTeacher.name ||
-          local.email !== cloudTeacher.email ||
-          localSubs !== remoteSubs ||
-          localClasses !== remoteClasses ||
-          waliDiff
-        ) {
-          this.state.teachers[idx] = {
-            ...local,
-            ...cloudTeacher,
-            id: (cloudTeacher.id && isValidUuid(cloudTeacher.id)) ? cloudTeacher.id : local.id,
-            userId: local.userId,
-            isWaliKelas: cloudTeacher.isWaliKelas !== undefined ? cloudTeacher.isWaliKelas : local.isWaliKelas,
-            homeRoomClassId: cloudTeacher.homeRoomClassId || local.homeRoomClassId,
-          };
+    if (Array.isArray(cloud.teachers)) {
+      cloud.teachers.forEach(cloudTeacher => {
+        const idx = this.state.teachers.findIndex(t => t.nip === cloudTeacher.nip);
+        if (idx === -1) {
+          this.state.teachers.push(cloudTeacher);
           changed = true;
+        } else {
+          const local = this.state.teachers[idx];
+          const remoteSubs = JSON.stringify(cloudTeacher.subjectPermissions || []);
+          const localSubs = JSON.stringify(local.subjectPermissions || []);
+          const remoteClasses = JSON.stringify(cloudTeacher.classPermissions || []);
+          const localClasses = JSON.stringify(local.classPermissions || []);
+          const waliDiff =
+            local.isWaliKelas !== cloudTeacher.isWaliKelas ||
+            (cloudTeacher.homeRoomClassId && local.homeRoomClassId !== cloudTeacher.homeRoomClassId);
+
+          if (
+            local.name !== cloudTeacher.name ||
+            local.email !== cloudTeacher.email ||
+            localSubs !== remoteSubs ||
+            localClasses !== remoteClasses ||
+            waliDiff
+          ) {
+            this.state.teachers[idx] = {
+              ...local,
+              ...cloudTeacher,
+              id: (cloudTeacher.id && isValidUuid(cloudTeacher.id)) ? cloudTeacher.id : local.id,
+              userId: local.userId,
+              isWaliKelas: cloudTeacher.isWaliKelas !== undefined ? cloudTeacher.isWaliKelas : local.isWaliKelas,
+              homeRoomClassId: cloudTeacher.homeRoomClassId || local.homeRoomClassId,
+            };
+            changed = true;
+          }
         }
-      }
-    });
+      });
+    }
 
     // Cross-link homeroom consistency between classes and teachers
     this.state.teachers.forEach(t => {
@@ -987,49 +1062,51 @@ export class DatabaseService {
     });
 
     // Merge students (by nisn)
-    cloud.students.forEach(cloudStudent => {
-      const idx = this.state.students.findIndex(s => s.nisn === cloudStudent.nisn);
-      if (idx === -1) {
-        this.state.students.push(cloudStudent);
-        changed = true;
-      } else {
-        const local = this.state.students[idx];
-        const oldId = local.id;
-        const idDiff = Boolean(cloudStudent.id && local.id !== cloudStudent.id);
-        if (
-          idDiff ||
-          local.name !== cloudStudent.name ||
-          local.classId !== cloudStudent.classId ||
-          local.gender !== cloudStudent.gender ||
-          local.birthDate !== cloudStudent.birthDate ||
-          local.nis !== cloudStudent.nis ||
-          local.isAnswerKeyAccount !== cloudStudent.isAnswerKeyAccount
-        ) {
-          this.state.students[idx] = { ...local, ...cloudStudent };
-          if (idDiff && cloudStudent.id) {
-            // Selaraskan referensi ID siswa pada scores & responses agar sinkron lintas perangkat
-            (this.state.scores || []).forEach(sc => {
-              if (sc.studentId === oldId) sc.studentId = cloudStudent.id;
-            });
-            (this.state.responses || []).forEach(r => {
-              if (r.studentId === oldId) r.studentId = cloudStudent.id;
-            });
-            (this.state.answers || []).forEach(a => {
-              if (a.studentId === oldId) a.studentId = cloudStudent.id;
-            });
+    if (Array.isArray(cloud.students)) {
+      cloud.students.forEach(cloudStudent => {
+        const idx = this.state.students.findIndex(s => s.nisn === cloudStudent.nisn);
+        if (idx === -1) {
+          this.state.students.push(cloudStudent);
+          changed = true;
+        } else {
+          const local = this.state.students[idx];
+          const oldId = local.id;
+          const idDiff = Boolean(cloudStudent.id && local.id !== cloudStudent.id);
+          if (
+            idDiff ||
+            local.name !== cloudStudent.name ||
+            local.classId !== cloudStudent.classId ||
+            local.gender !== cloudStudent.gender ||
+            local.birthDate !== cloudStudent.birthDate ||
+            local.nis !== cloudStudent.nis ||
+            local.isAnswerKeyAccount !== cloudStudent.isAnswerKeyAccount
+          ) {
+            this.state.students[idx] = { ...local, ...cloudStudent };
+            if (idDiff && cloudStudent.id) {
+              // Selaraskan referensi ID siswa pada scores & responses agar sinkron lintas perangkat
+              (this.state.scores || []).forEach(sc => {
+                if (sc.studentId === oldId) sc.studentId = cloudStudent.id;
+              });
+              (this.state.responses || []).forEach(r => {
+                if (r.studentId === oldId) r.studentId = cloudStudent.id;
+              });
+              (this.state.answers || []).forEach(a => {
+                if (a.studentId === oldId) a.studentId = cloudStudent.id;
+              });
+            }
+            changed = true;
           }
+        }
+      });
+
+      // Reconcile deleted students jika cloud sudah memiliki data
+      if (this.supabaseInitDone && cloud.students.length > 0) {
+        const cloudNisns = new Set(cloud.students.map(s => s.nisn));
+        const beforeCount = this.state.students.length;
+        this.state.students = this.state.students.filter(s => cloudNisns.has(s.nisn));
+        if (this.state.students.length !== beforeCount) {
           changed = true;
         }
-      }
-    });
-
-    // Reconcile deleted students jika cloud sudah memiliki data
-    if (this.supabaseInitDone && cloud.students.length > 0) {
-      const cloudNisns = new Set(cloud.students.map(s => s.nisn));
-      const beforeCount = this.state.students.length;
-      this.state.students = this.state.students.filter(s => cloudNisns.has(s.nisn));
-      if (this.state.students.length !== beforeCount) {
-        changed = true;
       }
     }
 
@@ -1221,7 +1298,7 @@ export class DatabaseService {
       });
 
       // Reconcile deleted tryouts: hapus dari state lokal jika tryout sudah dihapus dari Supabase (dan tidak sedang dalam proses push)
-      if (this.supabaseInitDone || cloud.tryouts.length > 0 || cloud.students.length > 0) {
+      if (this.supabaseInitDone || cloud.tryouts.length > 0 || (cloud.students && cloud.students.length > 0)) {
         const cloudToIds = new Set(cloud.tryouts.map(t => (t.id || '').toLowerCase().trim()));
         const cloudToCodes = new Set(cloud.tryouts.map(t => (t.code || '').toLowerCase().trim()));
         const removedTryoutIds = new Set<string>();
@@ -1560,7 +1637,8 @@ export class DatabaseService {
       });
 
       // Rekonsiliasi pembahasan yang telah dihapus di Cloud dari perangkat lain
-      if (this.supabaseInitDone || cloud.explanations.length > 0) {
+      // (Jangan lakukan rekonsiliasi jika fetch hanya menarik status PUBLISHED untuk portal siswa)
+      if (!cloud.isPublishedOnlyExplanations && (this.supabaseInitDone || cloud.explanations.length > 0)) {
         const cloudExpIds = new Set(cloud.explanations.map(ce => (ce.id || '').toLowerCase().trim()));
         const beforeExpCount = this.state.explanations.length;
         this.state.explanations = this.state.explanations.filter(e => {
@@ -1724,127 +1802,193 @@ export class DatabaseService {
 
   /**
    * Pull terbaru dari Supabase dan merge ke state lokal.
-   * Dilengkapi single-flight lock (isPullingCloud) agar tidak pernah tumpang tindih.
-   * Jika pushUnsynced=true (misal saat pengguna menekan tombol "Sinkronkan Cloud"),
-   * nilai ujian lokal yang belum masuk ke Supabase akan otomatis didorong terlebih dahulu.
+   * Dilengkapi single-flight lock (activePullPromise), scoped fetch per rute,
+   * serta cooldown agar tidak memicu unduhan berulang yang boros kuota egress.
    */
-  public async pullFromCloud(pushUnsynced = false): Promise<void> {
-    if (!sdb.isAvailable() || this.isPullingCloud || this.isPushingCloud) return;
-    this.isPullingCloud = true;
+  public async pullFromCloud(pushUnsyncedOrOptions: boolean | PullCloudOptions = false): Promise<void> {
+    if (!sdb.isAvailable() || this.isPushingCloud) return;
 
-    // Prioritas sinkronisasi cepat profil sekolah
-    sdb.fetchSchoolProfile().then(cp => {
-      if (cp) this.applySchoolProfile(cp);
-    }).catch(() => {});
+    const opts: PullCloudOptions = typeof pushUnsyncedOrOptions === 'boolean'
+      ? { pushUnsynced: pushUnsyncedOrOptions, force: pushUnsyncedOrOptions }
+      : (pushUnsyncedOrOptions || {});
 
-    try {
-      const cloudState = await sdb.fetchCoreState();
-      if (!cloudState) return;
-      const hadChanges = this.mergeCloudState(cloudState, !pushUnsynced);
-      if (hadChanges) {
-        this.persistState();
-        this.rebuildIndexes();
-        this.notifyListeners();
-        console.info('[DB] Cloud pull: data berhasil diperbarui dari Supabase.');
+    const activeCtx = this.getActiveSyncScope();
+    const targetScope = opts.scope || activeCtx.scope;
+    const targetStudentId = opts.studentId !== undefined ? opts.studentId : activeCtx.studentId;
+    const isSelectiveTables = Array.isArray(opts.tables) && opts.tables.length > 0;
+    const scopeUpgrade = this.needsScopeUpgrade(targetScope, targetStudentId);
+
+    // Jika sedang ada pull berjalan, tunggu proses tersebut selesai (coalescing)
+    if (this.activePullPromise) {
+      await this.activePullPromise;
+      // Jika setelah selesai scope sudah sesuai dan bukan selective/force, langsung keluar
+      if (!opts.force && !isSelectiveTables && !this.needsScopeUpgrade(targetScope, targetStudentId)) {
+        return;
       }
-
-      if (pushUnsynced) {
-        const validCloudTryoutIds = new Set((cloudState.tryouts || []).map(ct => ct.id));
-        const cloudScoreKeys = new Set(
-          (cloudState.scores || []).map(cs => `${cs.tryoutId}_${cs.studentId}`)
-        );
-        const unsyncedScores = (this.state.scores || []).filter(s => {
-          if (!validCloudTryoutIds.has(s.tryoutId)) return false;
-          return !cloudScoreKeys.has(`${s.tryoutId}_${s.studentId}`);
-        });
-
-        if (unsyncedScores.length > 0) {
-          const tryoutIdsWithUnsynced = Array.from(new Set(unsyncedScores.map(s => s.tryoutId)));
-          for (const toId of tryoutIdsWithUnsynced) {
-            const toUnsyncedScores = unsyncedScores.filter(s => s.tryoutId === toId);
-            const unsyncedStudentIds = new Set(toUnsyncedScores.map(s => s.studentId));
-            const toUnsyncedResponses = (this.state.responses || []).filter(
-              r => r.tryoutId === toId && unsyncedStudentIds.has(r.studentId)
-            );
-            await sdb.syncResponsesAndScores(toId, toUnsyncedResponses, toUnsyncedScores);
-          }
-        }
-
-        const cloudExpKeys = new Set((cloudState.explanations || []).map(ce => ce.id));
-        const deletedExps = this.getDeletedExplanationIdentifiers();
-        const unsyncedExplanations = (this.state.explanations || []).filter(
-          e => !cloudExpKeys.has(e.id) && !deletedExps.has((e.id || '').toLowerCase().trim())
-        );
-        if (unsyncedExplanations.length > 0) {
-          for (const exp of unsyncedExplanations) {
-            await sdb.syncExplanation(exp);
-          }
-        }
-
-        const cloudPkgCodes = new Set((cloudState.examPackages || []).map(p => (p.code || '').toLowerCase().trim()));
-        const cloudPkgIds = new Set((cloudState.examPackages || []).map(p => (p.id || '').toLowerCase().trim()));
-        const unsyncedPackages = (this.state.examPackages || []).filter(p => {
-          const idKey = (p.id || '').toLowerCase().trim();
-          const codeKey = (p.code || '').toLowerCase().trim();
-          return !cloudPkgIds.has(idKey) && !cloudPkgCodes.has(codeKey);
-        });
-        if (unsyncedPackages.length > 0) {
-          for (const pkg of unsyncedPackages) {
-            await sdb.syncExamPackage(pkg);
-          }
-        }
-      }
-    } catch (err) {
-      console.warn('[DB] pullFromCloud error:', err);
-    } finally {
-      this.isPullingCloud = false;
     }
+
+    if (this.isPullingCloud) return;
+
+    // Cooldown 15 detik untuk pull rutin agar tab-switch / navigasi cepat tidak tarik ulang full data
+    if (!opts.force && !isSelectiveTables && !scopeUpgrade && !opts.pushUnsynced) {
+      if (Date.now() - this.lastPullAt < 15_000) {
+        return;
+      }
+    }
+
+    const executePull = async () => {
+      this.isPullingCloud = true;
+      try {
+        const cloudState = await sdb.fetchCoreState({
+          scope: targetScope,
+          studentId: targetStudentId,
+          tables: opts.tables,
+        });
+        if (!cloudState) return;
+
+        const hadChanges = this.mergeCloudState(cloudState, !opts.pushUnsynced);
+        if (hadChanges) {
+          this.persistState();
+          this.rebuildIndexes();
+          this.notifyListeners();
+          console.info('[DB] Cloud pull: data berhasil diperbarui dari Supabase.');
+        }
+
+        if (!isSelectiveTables) {
+          this.loadedScope = targetScope;
+          this.loadedStudentId = targetStudentId;
+          this.lastPullAt = Date.now();
+        }
+
+        if (opts.pushUnsynced && targetScope === 'STAFF') {
+          const validCloudTryoutIds = new Set((cloudState.tryouts || []).map(ct => ct.id));
+          const cloudScoreKeys = new Set(
+            (cloudState.scores || []).map(cs => `${cs.tryoutId}_${cs.studentId}`)
+          );
+          const unsyncedScores = (this.state.scores || []).filter(s => {
+            if (!validCloudTryoutIds.has(s.tryoutId)) return false;
+            return !cloudScoreKeys.has(`${s.tryoutId}_${s.studentId}`);
+          });
+
+          if (unsyncedScores.length > 0) {
+            const tryoutIdsWithUnsynced = Array.from(new Set(unsyncedScores.map(s => s.tryoutId)));
+            for (const toId of tryoutIdsWithUnsynced) {
+              const toUnsyncedScores = unsyncedScores.filter(s => s.tryoutId === toId);
+              const unsyncedStudentIds = new Set(toUnsyncedScores.map(s => s.studentId));
+              const toUnsyncedResponses = (this.state.responses || []).filter(
+                r => r.tryoutId === toId && unsyncedStudentIds.has(r.studentId)
+              );
+              await sdb.syncResponsesAndScores(toId, toUnsyncedResponses, toUnsyncedScores);
+            }
+          }
+
+          const cloudExpKeys = new Set((cloudState.explanations || []).map(ce => ce.id));
+          const deletedExps = this.getDeletedExplanationIdentifiers();
+          const unsyncedExplanations = (this.state.explanations || []).filter(
+            e => !cloudExpKeys.has(e.id) && !deletedExps.has((e.id || '').toLowerCase().trim())
+          );
+          if (unsyncedExplanations.length > 0) {
+            for (const exp of unsyncedExplanations) {
+              await sdb.syncExplanation(exp);
+            }
+          }
+
+          const cloudPkgCodes = new Set((cloudState.examPackages || []).map(p => (p.code || '').toLowerCase().trim()));
+          const cloudPkgIds = new Set((cloudState.examPackages || []).map(p => (p.id || '').toLowerCase().trim()));
+          const unsyncedPackages = (this.state.examPackages || []).filter(p => {
+            const idKey = (p.id || '').toLowerCase().trim();
+            const codeKey = (p.code || '').toLowerCase().trim();
+            return !cloudPkgIds.has(idKey) && !cloudPkgCodes.has(codeKey);
+          });
+          if (unsyncedPackages.length > 0) {
+            for (const pkg of unsyncedPackages) {
+              await sdb.syncExamPackage(pkg);
+            }
+          }
+        }
+      } catch (err) {
+        console.warn('[DB] pullFromCloud error:', err);
+      } finally {
+        this.isPullingCloud = false;
+        this.activePullPromise = null;
+      }
+    };
+
+    this.activePullPromise = executePull();
+    await this.activePullPromise;
   }
 
   /**
-   * Mulai sinkronisasi otomatis dua arah secara realtime:
-   * 1. Supabase Realtime subscription (debounce 500ms)
-   * 2. Instant pull saat pindah tab / window fokus kembali (visibilitychange & focus)
-   * 3. Polling berkala setiap 8 detik sebagai jaring pengaman
+   * Mulai sinkronisasi otomatis dua arah secara realtime (hemat kuota egress):
+   * 1. Supabase Realtime subscription selektif per tabel (debounce 2000ms)
+   * 2. Pull saat tab/window fokus kembali dengan cooldown 3 menit
+   * 3. Polling fallback setiap 5 menit (dilewati di halaman login publik atau jika baru saja sync)
    */
   public startRealtimeSync(): () => void {
     if (!sdb.isAvailable()) return () => {};
 
     this.syncSubscribersCount++;
 
-    // Jika subscription sudah berjalan, reuse yang sudah ada
-    if (!this.realtimeChannel && !this.syncInterval) {
-      // 1. Lakukan pull awal agar data langsung sinkron
+    // Jika subscription sudah berjalan, cukup pastikan scope rute aktif sudah termuat
+    if (this.realtimeChannel || this.syncInterval) {
+      this.syncForCurrentRoute();
+    } else {
+      // 1. Pull awal (otomatis ter-coalesce dengan initSupabaseSync jika masih berjalan)
       this.pullFromCloud();
 
-      // 2. Subscribe Realtime Supabase dengan debounce 500ms
-      this.realtimeChannel = sdb.subscribeToChanges(() => {
+      // 2. Subscribe Realtime Supabase selektif per tabel yang berubah (debounce 2000ms)
+      this.realtimeChannel = sdb.subscribeToChanges((changedTable: string) => {
         if (this.isPushingCloud) return;
+        const { scope, studentId } = this.getActiveSyncScope();
+        const relevantTables = getTablesForScope(scope, studentId);
+        if (!relevantTables.has(changedTable)) return;
+
+        this.pendingRealtimeTables.add(changedTable);
         if (this.realtimeDebounceTimer) clearTimeout(this.realtimeDebounceTimer);
         this.realtimeDebounceTimer = setTimeout(() => {
-          this.pullFromCloud();
-        }, 500);
+          const tablesToFetch = Array.from(this.pendingRealtimeTables);
+          this.pendingRealtimeTables.clear();
+          if (tablesToFetch.length > 0) {
+            const latestCtx = this.getActiveSyncScope();
+            this.pullFromCloud({ scope: latestCtx.scope, studentId: latestCtx.studentId, tables: tablesToFetch, force: true });
+          }
+        }, 2000);
       });
 
-      // 3. Instant sync saat browser tab atau window kembali difokuskan
+      // 3. Pull saat tab/window difokuskan kembali HANYA jika sudah melewati cooldown 3 menit
       if (typeof window !== 'undefined') {
+        const FOCUS_COOLDOWN_MS = 180_000;
         this.focusSyncHandler = () => {
-          if (!this.isPushingCloud) this.pullFromCloud();
+          if (!this.isPushingCloud && Date.now() - this.lastPullAt >= FOCUS_COOLDOWN_MS) {
+            const { scope } = this.getActiveSyncScope();
+            if (scope !== 'PUBLIC_AUTH') {
+              this.pullFromCloud({ force: true });
+            }
+          }
         };
         this.visibilitySyncHandler = () => {
-          if (document.visibilityState === 'visible' && !this.isPushingCloud) {
-            this.pullFromCloud();
+          if (
+            document.visibilityState === 'visible' &&
+            !this.isPushingCloud &&
+            Date.now() - this.lastPullAt >= FOCUS_COOLDOWN_MS
+          ) {
+            const { scope } = this.getActiveSyncScope();
+            if (scope !== 'PUBLIC_AUTH') {
+              this.pullFromCloud({ force: true });
+            }
           }
         };
         window.addEventListener('focus', this.focusSyncHandler);
         document.addEventListener('visibilitychange', this.visibilitySyncHandler);
       }
 
-      // 4. Polling fallback hemat kuota (setiap 5 menit sebagai jaring pengaman, bukan 8 detik)
-      // Pembaruan data instan tetap ditangani 100% oleh Supabase Realtime WebSocket di atas
+      // 4. Polling fallback hemat kuota (setiap 5 menit, hanya untuk rute terotentikasi / monitoring)
       this.syncInterval = setInterval(() => {
         if (!this.isPushingCloud && document.visibilityState === 'visible') {
-          this.pullFromCloud();
+          const { scope } = this.getActiveSyncScope();
+          if (scope !== 'PUBLIC_AUTH' && Date.now() - this.lastPullAt >= 240_000) {
+            this.pullFromCloud({ force: true });
+          }
         }
       }, 300_000);
     }
@@ -1857,6 +2001,7 @@ export class DatabaseService {
           clearTimeout(this.realtimeDebounceTimer);
           this.realtimeDebounceTimer = null;
         }
+        this.pendingRealtimeTables.clear();
         if (this.syncInterval) {
           clearInterval(this.syncInterval);
           this.syncInterval = null;
@@ -3106,6 +3251,58 @@ export class DatabaseService {
       const matchDate = s.birthDate ? s.birthDate.trim() === cleanDate : true;
       return matchNisn && matchDate;
     });
+  }
+
+  /**
+   * Verifikasi 1 siswa (Tanggal Lahir + NISN) dengan fallback query ringan langsung ke Supabase
+   * apabila data lokal di perangkat belum berisi daftar siswa (misalnya saat baru buka /login).
+   */
+  public async verifyStudentFromCloud(birthDate: string, nisn: string): Promise<Student | undefined> {
+    const localMatch = this.getStudentByBirthDateAndNisn(birthDate, nisn);
+    if (localMatch) return localMatch;
+
+    const cleanDate = birthDate.trim();
+    const cleanNisn = nisn.trim();
+    const cleanDigits = cleanNisn.replace(/\D/g, '');
+
+    // Cek fleksibilitas format tanggal pada cache lokal terlebih dahulu
+    if (cleanDigits) {
+      const localByNisn = this.getStudentByNisn(cleanNisn);
+      if (localByNisn) {
+        const sDate = (localByNisn.birthDate || '').trim();
+        const targetParts = cleanDate.split(/[-/]/).map(p => parseInt(p, 10));
+        const sDateParts = sDate.split(/[-/]/).map(p => parseInt(p, 10));
+        const isDateMatch = !sDate || (
+          targetParts.length === 3 && sDateParts.length === 3 &&
+          targetParts.slice().sort().join('-') === sDateParts.slice().sort().join('-')
+        );
+        if (isDateMatch) return localByNisn;
+      }
+    }
+
+    if (!sdb.isAvailable()) return undefined;
+    const cloudStudent = await sdb.findStudentByNisn(cleanNisn);
+    if (!cloudStudent) return undefined;
+
+    const sDate = (cloudStudent.birthDate || '').trim();
+    const targetParts = cleanDate.split(/[-/]/).map(p => parseInt(p, 10));
+    const sDateParts = sDate.split(/[-/]/).map(p => parseInt(p, 10));
+    const isDateMatch = !sDate || sDate === cleanDate || (
+      targetParts.length === 3 && sDateParts.length === 3 &&
+      targetParts.slice().sort().join('-') === sDateParts.slice().sort().join('-')
+    );
+
+    if (!isDateMatch) return undefined;
+
+    const idx = this.state.students.findIndex(s => s.id === cloudStudent.id || s.nisn === cloudStudent.nisn);
+    if (idx === -1) {
+      this.state.students.push(cloudStudent);
+    } else {
+      this.state.students[idx] = { ...this.state.students[idx], ...cloudStudent };
+    }
+    this.persistState();
+    this.rebuildIndexes();
+    return cloudStudent;
   }
   public addStudent(student: Omit<Student, 'id'>, currentUser: any): Student {
     this.assertAdmin(currentUser, 'CREATE_STUDENT');

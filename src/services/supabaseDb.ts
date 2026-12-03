@@ -307,12 +307,14 @@ function toSupabaseTryoutCoreOnly(to: Tryout, supabaseAcademicYearId?: string): 
 
 function toSupabaseTryout(to: Tryout, supabaseAcademicYearId?: string): Record<string, unknown> {
   const isExt = Boolean(to.isExternal || to.source === 'EXTERNAL');
-  const existingMeta = ((to.scoringConfig as any)?._meta || {}) as Record<string, unknown>;
+  const existingMeta = { ...(((to.scoringConfig as any)?._meta || {}) as Record<string, unknown>) };
+  // Kolom top-level selected_question_columns & answer_key sudah ada (migrasi 008),
+  // sehingga tidak perlu diduplikasi ke dalam _meta (menghemat ~42 KB per tryout)
+  delete existingMeta.selectedQuestionColumns;
+  delete existingMeta.answerKey;
   const meta: Record<string, unknown> = {
     ...existingMeta,
     packageId: to.packageId,
-    selectedQuestionColumns: to.selectedQuestionColumns ?? null,
-    answerKey: to.answerKey ?? null,
     subjectId: to.subjectId,
     tryoutGroup: to.tryoutGroup ?? existingMeta.tryoutGroup,
     duplicateSubmissions: to.duplicateSubmissions ?? existingMeta.duplicateSubmissions ?? null,
@@ -721,13 +723,24 @@ function fromSupabaseExplanation(row: Record<string, unknown>): Explanation {
 // CORE SYNC SERVICE
 // ============================================================
 
+export type CloudSyncScope = 'PUBLIC_AUTH' | 'MONITORING' | 'STUDENT' | 'STAFF';
+
+export interface FetchCoreStateOptions {
+  scope?: CloudSyncScope;
+  studentId?: string;
+  /** Jika diisi, hanya tarik tabel tertentu (misal dari event Realtime) */
+  tables?: string[];
+  /** Lewati fetch school_profile jika baru saja diambil secara independen */
+  skipSchoolProfile?: boolean;
+}
+
 export interface SupabaseCoreState {
-  users: User[];
-  teachers: Teacher[];
-  students: Student[];
-  classes: ClassRoom[];
-  academicYears: AcademicYear[];
-  subjects: Subject[];
+  users?: User[];
+  teachers?: Teacher[];
+  students?: Student[];
+  classes?: ClassRoom[];
+  academicYears?: AcademicYear[];
+  subjects?: Subject[];
   materials?: Material[];
   competencies?: Competency[];
   examPackages?: ExamPackage[];
@@ -738,6 +751,38 @@ export interface SupabaseCoreState {
   responses?: Response[];
   scores?: Score[];
   explanations?: Explanation[];
+  isScopedAnswers?: boolean;
+  isPublishedOnlyExplanations?: boolean;
+}
+
+export function getTablesForScope(scope: CloudSyncScope, studentId?: string): Set<string> {
+  if (scope === 'PUBLIC_AUTH') {
+    return new Set(['school_profile', 'academic_years']);
+  }
+  if (scope === 'MONITORING') {
+    return new Set([
+      'school_profile', 'academic_years', 'classes', 'subjects',
+      'students', 'exam_packages', 'exam_package_subjects',
+      'tryouts', 'responses', 'scores'
+    ]);
+  }
+  if (scope === 'STUDENT') {
+    if (!studentId) {
+      return new Set(['school_profile', 'academic_years']);
+    }
+    return new Set([
+      'school_profile', 'academic_years', 'classes', 'subjects',
+      'students', 'exam_packages', 'exam_package_subjects',
+      'tryouts', 'scores', 'questions', 'answers', 'explanations'
+    ]);
+  }
+  // STAFF
+  return new Set([
+    'academic_years', 'classes', 'subjects', 'users', 'teachers',
+    'students', 'exam_packages', 'exam_package_subjects', 'tryouts',
+    'school_profile', 'responses', 'scores', 'materials',
+    'competencies', 'questions', 'answers', 'explanations'
+  ]);
 }
 
 class SupabaseDbService {
@@ -898,16 +943,23 @@ class SupabaseDbService {
   private async fetchAllRows<T = Record<string, unknown>>(
     table: string,
     pageSize = 1000,
-    maxPages = 100
+    maxPages = 100,
+    filter?: { column: string; value: string }
   ): Promise<{ data: T[]; error: { message: string } | null }> {
     if (!supabase) return { data: [], error: null };
     const allRows: T[] = [];
     let from = 0;
 
     for (let page = 0; page < maxPages; page++) {
-      const { data, error } = await supabase
+      let query = supabase
         .from(table)
-        .select('*')
+        .select('*');
+
+      if (filter) {
+        query = query.eq(filter.column, filter.value);
+      }
+
+      const { data, error } = await query
         .order('id', { ascending: true })
         .range(from, from + pageSize - 1);
 
@@ -927,37 +979,112 @@ class SupabaseDbService {
     return { data: allRows, error: null };
   }
 
-  // ----------------------------------------------------------
-  // FETCH: Load all core state from Supabase
-  // Used on fresh devices and background cloud sync
-  // ----------------------------------------------------------
-  public async fetchCoreState(): Promise<SupabaseCoreState | null> {
+  /**
+   * Lookup ringan 1 siswa berdasarkan NISN langsung dari Supabase (tanpa mengunduh tabel besar).
+   */
+  public async findStudentByNisn(nisn: string): Promise<Student | null> {
     if (!this.isAvailable() || !supabase) return null;
+    const cleanNisn = nisn.trim();
+    const digits = cleanNisn.replace(/\D/g, '');
+    const candidates = Array.from(
+      new Set([
+        cleanNisn,
+        digits,
+        digits ? digits.padStart(10, '0') : '',
+        digits ? digits.replace(/^0+/, '') : '',
+      ].filter(Boolean))
+    );
+    if (candidates.length === 0) return null;
 
     try {
-      // Fetch semua data secara paralel (gunakan fetchAllRows untuk tabel besar >1.000 baris)
+      const { data, error } = await supabase
+        .from('students')
+        .select('*')
+        .in('nisn', candidates)
+        .limit(1)
+        .maybeSingle();
+
+      if (error || !data) return null;
+      return fromSupabaseStudent(data as Record<string, unknown>, new Map());
+    } catch (e) {
+      this.log('findStudentByNisn error: ' + e, 'warn');
+      return null;
+    }
+  }
+
+  public static getTablesForScope = getTablesForScope;
+
+  // ----------------------------------------------------------
+  // FETCH: Load scoped or selective state from Supabase
+  // Used on fresh devices and background cloud sync
+  // ----------------------------------------------------------
+  public async fetchCoreState(options: FetchCoreStateOptions = {}): Promise<SupabaseCoreState | null> {
+    if (!this.isAvailable() || !supabase) return null;
+
+    const scope: CloudSyncScope = options.scope || 'STAFF';
+    const studentId = options.studentId;
+    const scopeTables = SupabaseDbService.getTablesForScope(scope, studentId);
+
+    let targetTables = new Set<string>(scopeTables);
+    if (Array.isArray(options.tables) && options.tables.length > 0) {
+      targetTables = new Set(options.tables.filter(t => scopeTables.has(t)));
+      // Jaga pasangan tabel relasional agar pemetaan tetap utuh
+      if (targetTables.has('exam_packages') || targetTables.has('exam_package_subjects')) {
+        if (scopeTables.has('exam_packages')) targetTables.add('exam_packages');
+        if (scopeTables.has('exam_package_subjects')) targetTables.add('exam_package_subjects');
+      }
+      if (targetTables.has('teachers') && scopeTables.has('users')) {
+        targetTables.add('users');
+      }
+      if (targetTables.has('classes') && scopeTables.has('academic_years')) {
+        targetTables.add('academic_years');
+      }
+      if (targetTables.has('students') && scopeTables.has('classes')) {
+        targetTables.add('classes');
+      }
+    }
+
+    if (options.skipSchoolProfile) {
+      targetTables.delete('school_profile');
+    }
+
+    if (targetTables.size === 0) return {};
+
+    const shouldFetch = (table: string) => targetTables.has(table);
+    const noopList = Promise.resolve({ data: null as any[] | null, error: null as any });
+    const noopSingle = Promise.resolve({ data: null as any, error: null as any });
+
+    try {
       const [
         ayRes, classRes, subjectRes, userRes, teacherRes, studentRes,
         pkgRes, pkgSubRes, toRes, spRes, respRes, scRes,
         matRes, compRes, qRes, ansRes, expRes
       ] = await Promise.all([
-        supabase.from('academic_years').select('*'),
-        supabase.from('classes').select('*'),
-        supabase.from('subjects').select('*'),
-        supabase.from('users').select('*'),
-        supabase.from('teachers').select('*'),
-        this.fetchAllRows('students'),
-        supabase.from('exam_packages').select('*'),
-        supabase.from('exam_package_subjects').select('*'),
-        supabase.from('tryouts').select('*'),
-        supabase.from('school_profile').select('*').limit(1).maybeSingle(),
-        this.fetchAllRows('responses'),
-        this.fetchAllRows('scores'),
-        supabase.from('materials').select('*'),
-        supabase.from('competencies').select('*'),
-        this.fetchAllRows('questions'),
-        this.fetchAllRows('answers'),
-        supabase.from('explanations').select('*'),
+        shouldFetch('academic_years') ? supabase.from('academic_years').select('*') : noopList,
+        shouldFetch('classes') ? supabase.from('classes').select('*') : noopList,
+        shouldFetch('subjects') ? supabase.from('subjects').select('*') : noopList,
+        shouldFetch('users') ? supabase.from('users').select('*') : noopList,
+        shouldFetch('teachers') ? supabase.from('teachers').select('*') : noopList,
+        shouldFetch('students') ? this.fetchAllRows('students') : noopList,
+        shouldFetch('exam_packages') ? supabase.from('exam_packages').select('*') : noopList,
+        shouldFetch('exam_package_subjects') ? supabase.from('exam_package_subjects').select('*') : noopList,
+        shouldFetch('tryouts') ? supabase.from('tryouts').select('*') : noopList,
+        shouldFetch('school_profile') ? supabase.from('school_profile').select('*').limit(1).maybeSingle() : noopSingle,
+        shouldFetch('responses') ? this.fetchAllRows('responses') : noopList,
+        shouldFetch('scores') ? this.fetchAllRows('scores') : noopList,
+        shouldFetch('materials') ? supabase.from('materials').select('*') : noopList,
+        shouldFetch('competencies') ? supabase.from('competencies').select('*') : noopList,
+        shouldFetch('questions') ? this.fetchAllRows('questions') : noopList,
+        shouldFetch('answers')
+          ? (scope === 'STUDENT' && studentId
+              ? this.fetchAllRows('answers', 1000, 100, { column: 'student_id', value: studentId })
+              : this.fetchAllRows('answers'))
+          : noopList,
+        shouldFetch('explanations')
+          ? (scope === 'STUDENT'
+              ? supabase.from('explanations').select('*').eq('status', 'PUBLISHED')
+              : supabase.from('explanations').select('*'))
+          : noopList,
       ]);
 
       if (ayRes.error) throw new Error('academic_years: ' + ayRes.error.message);
@@ -969,132 +1096,178 @@ class SupabaseDbService {
       if (respRes.error) throw new Error('responses: ' + respRes.error.message);
       if (scRes.error) throw new Error('scores: ' + scRes.error.message);
 
-      // Build mapping: Supabase UUID → local data
-      const academicYears: AcademicYear[] = (ayRes.data || []).map(fromSupabaseAcademicYear);
+      const result: SupabaseCoreState = {};
+
       const supabaseAyIdToLocalId = new Map<string, string>();
-      academicYears.forEach(ay => {
-        supabaseAyIdToLocalId.set(ay.id, ay.id);
-        if (ay.isActive) this.cachedAcademicYearId = ay.id;
-      });
-      if (!this.cachedAcademicYearId && academicYears.length > 0) {
-        this.cachedAcademicYearId = academicYears[0].id;
+      if (shouldFetch('academic_years')) {
+        const academicYears: AcademicYear[] = (ayRes.data || []).map(fromSupabaseAcademicYear);
+        academicYears.forEach(ay => {
+          supabaseAyIdToLocalId.set(ay.id, ay.id);
+          if (ay.isActive) this.cachedAcademicYearId = ay.id;
+        });
+        if (!this.cachedAcademicYearId && academicYears.length > 0) {
+          this.cachedAcademicYearId = academicYears[0].id;
+        }
+        result.academicYears = academicYears;
       }
 
-      const classes: ClassRoom[] = (classRes.data || []).map(
-        (row: Record<string, unknown>) => fromSupabaseClass(row, supabaseAyIdToLocalId)
-      );
       const supabaseClassIdToLocalId = new Map<string, string>();
-      classes.forEach(c => {
-        supabaseClassIdToLocalId.set(c.id, c.id);
-        this.classIdMap.set(c.id, c.id);
-        this.classIdMap.set(c.name.trim().toLowerCase(), c.id);
-      });
-
-      const subjects: Subject[] = (subjectRes.data || []).map(fromSupabaseSubject);
-
-      const users: User[] = (userRes.data || []).map(fromSupabaseUser);
-      const supabaseUserIdToLocalId = new Map<string, string>();
-      users.forEach(u => supabaseUserIdToLocalId.set(u.id, u.id));
-
-      const teachers: Teacher[] = (teacherRes.data || []).map(
-        (row: Record<string, unknown>) => fromSupabaseTeacher(row, supabaseUserIdToLocalId)
-      );
-      teachers.forEach(t => {
-        this.teacherIdMap.set(t.id, t.id);
-        if (t.nip) this.teacherIdMap.set(t.nip.trim(), t.id);
-      });
-
-      // Cross-link homeroom consistency between classes & teachers
-      teachers.forEach(t => {
-        if (t.isWaliKelas && t.homeRoomClassId) {
-          const cls = classes.find(c => c.id === t.homeRoomClassId);
-          if (cls && !cls.homeRoomTeacherId) {
-            cls.homeRoomTeacherId = t.id;
-          }
-        }
-      });
-      classes.forEach(c => {
-        if (c.homeRoomTeacherId) {
-          const t = teachers.find(tch => tch.id === c.homeRoomTeacherId);
-          if (t) {
-            t.isWaliKelas = true;
-            if (!t.homeRoomClassId) t.homeRoomClassId = c.id;
-          }
-        }
-      });
-
-      // Hubungkan password guru (dari password_hint) ke User object agar login multi-device berhasil
-      users.forEach(u => {
-        const matchedT = teachers.find(
-          t => t.userId === u.id || (t.email && t.email.toLowerCase() === u.email.toLowerCase())
+      if (shouldFetch('classes')) {
+        const classes: ClassRoom[] = (classRes.data || []).map(
+          (row: Record<string, unknown>) => fromSupabaseClass(row, supabaseAyIdToLocalId)
         );
-        if (matchedT && matchedT.password) {
-          (u as any).password = matchedT.password;
-        } else if (u.email === 'admin@sekolah.com') {
-          (u as any).password = 'admin123';
-        } else if (!u.password) {
-          (u as any).password = 'password123';
-        }
-      });
-
-      const students: Student[] = (studentRes.data || []).map(
-        (row: Record<string, unknown>) => fromSupabaseStudent(row, supabaseClassIdToLocalId)
-      );
-
-      // Exam packages & Tryouts
-      const examPackagesData = pkgRes?.data || [];
-      const examPackageSubjectsData = pkgSubRes?.data || [];
-      const tryoutsData = toRes?.data || [];
-
-      const subjectsByPkg = new Map<string, ExamPackageSubject[]>();
-      examPackageSubjectsData.forEach((row: any) => {
-        const pkgId = String(row.package_id);
-        const list = subjectsByPkg.get(pkgId) || [];
-        list.push({
-          id: String(row.id),
-          packageId: pkgId,
-          subjectId: String(row.subject_id),
-          teacherId: row.teacher_id ? String(row.teacher_id) : undefined,
-          googleFormUrl: row.google_form_url ? String(row.google_form_url) : undefined,
-          googleSheetUrl: row.google_sheet_url ? String(row.google_sheet_url) : undefined,
-          answerKey: Array.isArray(row.answer_key) ? row.answer_key : [],
-          totalQuestions: Number(row.total_questions) || 40,
-          durationMinutes: Number(row.duration_minutes) || 60,
-          passingGrade: Number(row.passing_grade) || 75,
-          syncStatus: row.sync_status || 'SYNCED',
-          lastUpdatedBy: row.last_updated_by ? String(row.last_updated_by) : undefined,
-          updatedAt: row.updated_at ? String(row.updated_at) : undefined,
-          enrolledStudentIds: Array.isArray(row.enrolled_student_ids) ? row.enrolled_student_ids : undefined,
+        classes.forEach(c => {
+          supabaseClassIdToLocalId.set(c.id, c.id);
+          this.classIdMap.set(c.id, c.id);
+          this.classIdMap.set(c.name.trim().toLowerCase(), c.id);
         });
-        subjectsByPkg.set(pkgId, list);
-      });
+        result.classes = classes;
+      }
 
-      const examPackages: ExamPackage[] = examPackagesData.map((row: any) =>
-        fromSupabaseExamPackage(row, subjectsByPkg.get(String(row.id)) || [])
+      if (shouldFetch('subjects')) {
+        result.subjects = (subjectRes.data || []).map(fromSupabaseSubject);
+      }
+
+      const supabaseUserIdToLocalId = new Map<string, string>();
+      if (shouldFetch('users')) {
+        const users: User[] = (userRes.data || []).map(fromSupabaseUser);
+        users.forEach(u => supabaseUserIdToLocalId.set(u.id, u.id));
+        result.users = users;
+      }
+
+      if (shouldFetch('teachers')) {
+        const teachers: Teacher[] = (teacherRes.data || []).map(
+          (row: Record<string, unknown>) => fromSupabaseTeacher(row, supabaseUserIdToLocalId)
+        );
+        teachers.forEach(t => {
+          this.teacherIdMap.set(t.id, t.id);
+          if (t.nip) this.teacherIdMap.set(t.nip.trim(), t.id);
+        });
+
+        if (result.classes) {
+          teachers.forEach(t => {
+            if (t.isWaliKelas && t.homeRoomClassId) {
+              const cls = result.classes!.find(c => c.id === t.homeRoomClassId);
+              if (cls && !cls.homeRoomTeacherId) {
+                cls.homeRoomTeacherId = t.id;
+              }
+            }
+          });
+          result.classes.forEach(c => {
+            if (c.homeRoomTeacherId) {
+              const t = teachers.find(tch => tch.id === c.homeRoomTeacherId);
+              if (t) {
+                t.isWaliKelas = true;
+                if (!t.homeRoomClassId) t.homeRoomClassId = c.id;
+              }
+            }
+          });
+        }
+
+        if (result.users) {
+          result.users.forEach(u => {
+            const matchedT = teachers.find(
+              t => t.userId === u.id || (t.email && t.email.toLowerCase() === u.email.toLowerCase())
+            );
+            if (matchedT && matchedT.password) {
+              (u as any).password = matchedT.password;
+            } else if (u.email === 'admin@sekolah.com') {
+              (u as any).password = 'admin123';
+            } else if (!u.password) {
+              (u as any).password = 'password123';
+            }
+          });
+        }
+
+        result.teachers = teachers;
+      }
+
+      if (shouldFetch('students')) {
+        result.students = (studentRes.data || []).map(
+          (row: Record<string, unknown>) => fromSupabaseStudent(row, supabaseClassIdToLocalId)
+        );
+      }
+
+      if (shouldFetch('exam_packages')) {
+        const examPackagesData = pkgRes?.data || [];
+        const examPackageSubjectsData = pkgSubRes?.data || [];
+        const subjectsByPkg = new Map<string, ExamPackageSubject[]>();
+        examPackageSubjectsData.forEach((row: any) => {
+          const pkgId = String(row.package_id);
+          const list = subjectsByPkg.get(pkgId) || [];
+          list.push({
+            id: String(row.id),
+            packageId: pkgId,
+            subjectId: String(row.subject_id),
+            teacherId: row.teacher_id ? String(row.teacher_id) : undefined,
+            googleFormUrl: row.google_form_url ? String(row.google_form_url) : undefined,
+            googleSheetUrl: row.google_sheet_url ? String(row.google_sheet_url) : undefined,
+            answerKey: Array.isArray(row.answer_key) ? row.answer_key : [],
+            totalQuestions: Number(row.total_questions) || 40,
+            durationMinutes: Number(row.duration_minutes) || 60,
+            passingGrade: Number(row.passing_grade) || 75,
+            syncStatus: row.sync_status || 'SYNCED',
+            lastUpdatedBy: row.last_updated_by ? String(row.last_updated_by) : undefined,
+            updatedAt: row.updated_at ? String(row.updated_at) : undefined,
+            enrolledStudentIds: Array.isArray(row.enrolled_student_ids) ? row.enrolled_student_ids : undefined,
+          });
+          subjectsByPkg.set(pkgId, list);
+        });
+
+        result.examPackages = examPackagesData.map((row: any) =>
+          fromSupabaseExamPackage(row, subjectsByPkg.get(String(row.id)) || [])
+        );
+      }
+
+      if (shouldFetch('tryouts')) {
+        result.tryouts = (toRes?.data || []).map((row: any) => fromSupabaseTryout(row));
+      }
+
+      if (shouldFetch('responses')) {
+        result.responses = (respRes?.data || []).map((row: any) => fromSupabaseResponse(row));
+      }
+
+      if (shouldFetch('scores')) {
+        result.scores = (scRes?.data || []).map((row: any) => fromSupabaseScore(row));
+      }
+
+      if (shouldFetch('materials')) {
+        result.materials = (matRes?.data || []).map(fromSupabaseMaterial);
+      }
+
+      if (shouldFetch('competencies')) {
+        result.competencies = (compRes?.data || []).map(fromSupabaseCompetency);
+      }
+
+      if (shouldFetch('questions')) {
+        result.questions = (qRes?.data || []).map(fromSupabaseQuestion);
+      }
+
+      if (shouldFetch('answers')) {
+        result.answers = (ansRes?.data || []).map(fromSupabaseAnswer);
+        if (scope === 'STUDENT' && studentId) {
+          result.isScopedAnswers = true;
+        }
+      }
+
+      if (shouldFetch('explanations')) {
+        result.explanations = (expRes?.data || []).map((row: any) => fromSupabaseExplanation(row));
+        if (scope === 'STUDENT') {
+          result.isPublishedOnlyExplanations = true;
+        }
+      }
+
+      if (shouldFetch('school_profile') && spRes?.data) {
+        result.schoolProfile = fromSupabaseSchoolProfile(spRes.data as Record<string, unknown>);
+      }
+
+      this.log(
+        `Loaded [${scope}${options.tables ? ':' + options.tables.join(',') : ''}] from Supabase: ` +
+        `${result.students?.length ?? '-'} students, ${result.tryouts?.length ?? '-'} tryouts, ` +
+        `${result.answers?.length ?? '-'} answers, ${result.scores?.length ?? '-'} scores`
       );
 
-      const tryouts: Tryout[] = tryoutsData.map((row: any) => fromSupabaseTryout(row));
-
-      const responses: Response[] = (respRes?.data || []).map((row: any) => fromSupabaseResponse(row));
-      const scores: Score[] = (scRes?.data || []).map((row: any) => fromSupabaseScore(row));
-
-      const materials: Material[] = (matRes?.data || []).map(fromSupabaseMaterial);
-      const competencies: Competency[] = (compRes?.data || []).map(fromSupabaseCompetency);
-      const questions: Question[] = (qRes?.data || []).map(fromSupabaseQuestion);
-      const answers: Answer[] = (ansRes?.data || []).map(fromSupabaseAnswer);
-      const explanations: Explanation[] = (expRes?.data || []).map((row: any) => fromSupabaseExplanation(row));
-
-      const schoolProfile: SchoolProfile | undefined = spRes?.data
-        ? fromSupabaseSchoolProfile(spRes.data as Record<string, unknown>)
-        : undefined;
-
-      this.log(`Loaded from Supabase: ${users.length} users, ${teachers.length} teachers, ${students.length} students, ${classes.length} classes, ${examPackages.length} packages, ${tryouts.length} tryouts, ${questions.length} questions, ${answers.length} answers, ${explanations.length} explanations, ${responses.length} responses, ${scores.length} scores${schoolProfile ? ', school profile' : ''}`);
-
-      return {
-        users, teachers, students, classes, academicYears, subjects,
-        materials, competencies, questions, answers,
-        examPackages, tryouts, schoolProfile, responses, scores, explanations
-      };
+      return result;
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       this.log('fetchCoreState failed: ' + msg, 'warn');
@@ -2341,7 +2514,7 @@ class SupabaseDbService {
    * Callback `onchange` dipanggil saat ada INSERT/UPDATE/DELETE dari perangkat lain.
    * @returns channel object (gunakan di unsubscribe() saat cleanup)
    */
-  public subscribeToChanges(onchange: () => void): unknown {
+  public subscribeToChanges(onchange: (table: string) => void): unknown {
     if (!this.isAvailable() || !supabase) return null;
 
     const TABLES = [
@@ -2355,7 +2528,7 @@ class SupabaseDbService {
       channel.on(
         'postgres_changes',
         { event: '*', schema: 'public', table },
-        (_payload: unknown) => { onchange(); }
+        (_payload: unknown) => { onchange(table); }
       );
     });
 
@@ -2363,7 +2536,7 @@ class SupabaseDbService {
       if (status === 'SUBSCRIBED') {
         console.info('[SupabaseDB] Realtime aktif — perubahan dari perangkat lain disinkronkan otomatis.');
       } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-        console.warn('[SupabaseDB] Realtime error/timeout, fallback ke polling 30s.');
+        console.warn('[SupabaseDB] Realtime error/timeout, fallback ke polling hemat kuota.');
       }
     });
 

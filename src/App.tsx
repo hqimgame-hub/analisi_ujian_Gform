@@ -78,6 +78,11 @@ function AppContent() {
 
   const activeRoute = getNormalizedPath(currentPath);
 
+  // Pastikan data cloud sesuai scope rute saat user berpindah halaman (mis. /login -> /guru atau /hasil)
+  useEffect(() => {
+    dbService.syncForCurrentRoute();
+  }, [activeRoute, currentUser?.id]);
+
   const navigateTo = (path: string) => {
     window.history.pushState({}, '', path);
     setCurrentPath(path);

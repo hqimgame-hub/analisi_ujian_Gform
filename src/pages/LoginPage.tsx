@@ -75,7 +75,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
     }
   };
 
-  const handleStudentLookup = (e: React.FormEvent) => {
+  const handleStudentLookup = async (e: React.FormEvent) => {
     e.preventDefault();
     setStudentError('');
 
@@ -84,7 +84,7 @@ export const LoginPage: React.FC<LoginPageProps> = ({
       return;
     }
 
-    const verifiedStudent = dbService.getStudentByBirthDateAndNisn(birthDate.trim(), nisn.trim());
+    const verifiedStudent = await dbService.verifyStudentFromCloud(birthDate.trim(), nisn.trim());
     if (verifiedStudent) {
       sessionStorage.setItem('verified_student_id', verifiedStudent.id);
       if (onNavigate) {

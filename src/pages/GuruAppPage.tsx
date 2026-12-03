@@ -202,7 +202,7 @@ export const GuruAppPage: React.FC<GuruAppPageProps> = ({ currentUser: initialUs
   const handleManualCloudSync = async () => {
     setIsCloudSyncing(true);
     try {
-      await dbService.pullFromCloud(true);
+      await dbService.pullFromCloud({ pushUnsynced: true, force: true });
       refreshData();
       triggerToast('Sinkronisasi cloud berhasil: seluruh data nilai dan paket telah diselaraskan 100% dengan database terpusat.');
     } catch (err: any) {
@@ -1098,6 +1098,9 @@ export const GuruAppPage: React.FC<GuruAppPageProps> = ({ currentUser: initialUs
     }
   };
 
+  // Hash CSV terakhir per tryout agar autoSync tidak menulis ulang ke Supabase jika isi Sheet tidak berubah
+  const lastAutoSyncedCsvSignatureRef = useRef<Record<string, string>>({});
+
   // ── Sync: Ambil CSV dan sinkronkan data (hanya buka modal jika manual & belum terkonfigurasi) ──
   const syncTryoutFromSheet = async (tryout: Tryout, isManual = false) => {
     if (!tryout.googleSheetUrl) return;
@@ -1109,6 +1112,21 @@ export const GuruAppPage: React.FC<GuruAppPageProps> = ({ currentUser: initialUs
 
     try {
       const csvText = await GoogleIntegrationService.fetchSheetCsv(tryout.googleSheetUrl);
+      let hash = 2166136261;
+      for (let i = 0; i < csvText.length; i++) {
+        hash ^= csvText.charCodeAt(i);
+        hash = Math.imul(hash, 16777619);
+      }
+      const csvSignature = `${csvText.length}:${hash >>> 0}`;
+
+      if (!isManual && lastAutoSyncedCsvSignatureRef.current[tryout.id] === csvSignature && dbService.getScoresByTryout(tryout.id).length > 0) {
+        setSheetSyncStatus(prev => ({
+          ...prev,
+          [tryout.id]: { lastSyncAt: new Date(), status: 'success', newCount: 0, errorMsg: '' },
+        }));
+        return;
+      }
+
       const { headers, rows } = GoogleIntegrationService.parseRawSheetText(csvText);
       if (rows.length === 0) {
         const hasOldData =
@@ -1141,6 +1159,7 @@ export const GuruAppPage: React.FC<GuruAppPageProps> = ({ currentUser: initialUs
         const nameCol = GoogleIntegrationService.autoDetectNameColumn(headers);
         const scoreCol = GoogleIntegrationService.autoDetectScoreColumn(headers);
         await executeSheetSync(tryout, headers, rows, savedCols, nisnCol, nameCol, scoreCol, detectedKeyRow);
+        lastAutoSyncedCsvSignatureRef.current[tryout.id] = csvSignature;
         return;
       }
 

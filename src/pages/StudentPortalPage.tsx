@@ -76,12 +76,14 @@ export const StudentPortalPage: React.FC = () => {
   const [isLockedOut, setIsLockedOut] = useState(false);
   const [lockoutTimer, setLockoutTimer] = useState(0);
 
-  // Auto pull data dari cloud saat pertama kali halaman siswa dibuka
+  // Realtime Database Subscription & Auto Sync with Cloud / Admin / Guru / Walas
   useEffect(() => {
-    dbService.pullFromCloud().catch(() => {});
+    const stopRealtimeSync = dbService.startRealtimeSync();
+    return () => {
+      stopRealtimeSync();
+    };
   }, []);
 
-  // Realtime Database Subscription & Auto Sync with Cloud / Admin / Guru / Walas
   useEffect(() => {
     const refreshData = () => {
       const freshTryouts = dbService.getTryouts();
@@ -129,11 +131,9 @@ export const StudentPortalPage: React.FC = () => {
 
     refreshData();
     const unsubscribe = dbService.subscribe(refreshData);
-    const stopRealtimeSync = dbService.startRealtimeSync();
 
     return () => {
       unsubscribe();
-      stopRealtimeSync();
     };
   }, [verifiedStudent?.id, selectedTryoutId]);
 
@@ -141,7 +141,7 @@ export const StudentPortalPage: React.FC = () => {
   const handleManualSync = async () => {
     setIsCloudSyncing(true);
     try {
-      await dbService.pullFromCloud();
+      await dbService.pullFromCloud({ force: true });
       setLastSyncTime(new Date());
     } catch {
       // ignore
@@ -284,9 +284,9 @@ export const StudentPortalPage: React.FC = () => {
       return;
     }
 
-    setTimeout(() => {
-      // 1. Cek langsung dengan getStudentByBirthDateAndNisn
-      let student = dbService.getStudentByBirthDateAndNisn(targetDate, targetNisn);
+    setTimeout(async () => {
+      // 1. Cek lokal terlebih dahulu, lalu fallback 1-baris langsung ke Supabase jika device baru
+      let student = await dbService.verifyStudentFromCloud(targetDate, targetNisn);
 
       // 2. Normalisasi fallback jika format tanggal lahir tersimpan sedikit berbeda
       if (!student) {
@@ -318,11 +318,16 @@ export const StudentPortalPage: React.FC = () => {
       setFailedAttempts(0);
       sessionStorage.setItem('verified_student_id', student.id);
 
-      // Isolation: Find score matching verified student.id within allowed visible containers
-      const sClass = allClasses.find(c => c.id === student.classId);
+      // Tarik data scoped khusus untuk siswa terverifikasi (skor + jawaban milik siswa ini saja)
+      await dbService.pullFromCloud({ scope: 'STUDENT', studentId: student.id, force: true }).catch(() => {});
+
+      // Isolation: Find score matching verified student.id within allowed visible containers (baca dari dbService terbaru setelah cloud pull)
+      const latestClasses = dbService.getClasses();
+      const latestScores = dbService.getScores();
+      const sClass = latestClasses.find(c => c.id === student.classId);
       const allowedTryouts = dbService.getTryoutsForStudent(student.classId, sClass?.gradeLevel);
       const allowedTryoutIds = new Set(allowedTryouts.map(t => t.id));
-      const studentScores = allScores.filter(s => s.studentId === student.id && allowedTryoutIds.has(s.tryoutId));
+      const studentScores = latestScores.filter(s => s.studentId === student.id && allowedTryoutIds.has(s.tryoutId));
       const scoreObj = studentScores.find(s => s.tryoutId === selectedTryoutId) || studentScores[0];
 
       if (!scoreObj) {

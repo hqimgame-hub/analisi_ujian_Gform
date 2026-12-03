@@ -63,6 +63,7 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
   const { toast } = useToast();
   const selectedSubjectIdRef = useRef<string>(selectedSubjectId);
   const syncInFlightRef = useRef<boolean>(false);
+  const lastCloudPullAtRef = useRef<number>(0);
 
   useEffect(() => {
     selectedSubjectIdRef.current = selectedSubjectId;
@@ -149,18 +150,28 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
   }, []);
 
   // Sinkronkan Cloud (Supabase) + Google Spreadsheet secara nyata
-  const performRealTimeSync = useCallback(async (targetSubjectId?: string, includeOtherSubjects = false) => {
+  // Hemat kuota: Supabase hanya ditarik saat init, manual refresh, atau maksimal tiap 5 menit (perubahan real-time ditangani WebSocket),
+  // sementara Google Sheet live snapshot tetap diperbarui tiap 30 detik.
+  const performRealTimeSync = useCallback(async (
+    targetSubjectId?: string,
+    includeOtherSubjects = false,
+    forceCloudPull = false
+  ) => {
     if (syncInFlightRef.current) return;
     syncInFlightRef.current = true;
     const activeSubId = targetSubjectId ?? selectedSubjectIdRef.current;
 
-    try {
-      await dbService.pullFromCloud();
-      setLastCloudSyncAt(
-        new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
-      );
-    } catch {
-      // Tetap lanjutkan baca sheet langsung meskipun cloud gagal/offline
+    const shouldPullCloud = forceCloudPull || (Date.now() - lastCloudPullAtRef.current >= 300_000);
+    if (shouldPullCloud) {
+      try {
+        await dbService.pullFromCloud({ scope: 'MONITORING', force: forceCloudPull });
+        lastCloudPullAtRef.current = Date.now();
+        setLastCloudSyncAt(
+          new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+        );
+      } catch {
+        // Tetap lanjutkan baca sheet langsung meskipun cloud gagal/offline
+      }
     }
 
     setSchoolProfile(dbService.getSchoolProfile());
@@ -200,12 +211,12 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
 
     const unsubscribe = dbService.subscribe(handleLocalUpdate);
 
-    // Sinkronisasi awal penuh saat halaman dibuka (tarik cloud + semua sheet aktif)
-    performRealTimeSync(selectedSubjectId, true);
+    // Sinkronisasi awal penuh saat halaman dibuka (tarik cloud monitoring + semua sheet aktif)
+    performRealTimeSync(selectedSubjectId, true, true);
 
     const intervalId = setInterval(() => {
       if (typeof document === 'undefined' || document.visibilityState === 'visible') {
-        performRealTimeSync(selectedSubjectIdRef.current, false);
+        performRealTimeSync(selectedSubjectIdRef.current, false, false);
       }
     }, 30000);
 
@@ -219,7 +230,7 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
   const handleManualRefresh = async () => {
     setIsRefreshing(true);
     try {
-      await performRealTimeSync(selectedSubjectId, true);
+      await performRealTimeSync(selectedSubjectId, true, true);
     } finally {
       setIsRefreshing(false);
     }

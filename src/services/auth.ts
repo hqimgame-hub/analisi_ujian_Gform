@@ -254,14 +254,9 @@ class AuthService {
       identifier = 'admin@sekolah.com';
     }
 
-    // Sinkronisasi data cloud dijalankan di background (non-blocking) agar proses login instan (< 100ms)
-    if (isSupabaseConfigured() && supabase) {
-      dbService.pullFromCloud().catch(err => {
-        console.warn('[Auth] Background pullFromCloud saat login diabaikan:', err);
-      });
-    }
-
     // Verifikasi kredensial akun sistem (online Supabase & database terintegrasi)
+    // Catatan: loginWithMockData sudah melakukan single-row fallback query ke Supabase jika diperlukan,
+    // dan sinkronisasi data panel staff dilakukan otomatis setelah redirect ke /admin, /guru, atau /wali-kelas.
     return this.loginWithMockData(identifier, password, isSupabaseConfigured());
   }
 
