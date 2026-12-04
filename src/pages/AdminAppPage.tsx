@@ -4105,6 +4105,7 @@ export const AdminAppPage: React.FC<AdminAppPageProps> = ({ currentUser, onNavig
                     value={formCode}
                     onChange={e => setFormCode(e.target.value)}
                     placeholder="KIM"
+                    maxLength={20}
                     className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl font-mono uppercase text-slate-900 dark:text-slate-100"
                     required
                   />

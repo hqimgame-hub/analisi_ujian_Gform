@@ -101,6 +101,7 @@ export class DatabaseService {
   private pendingTryoutIds = new Set<string>();
   private pendingPackageIds = new Set<string>();
   private pendingTeacherNips = new Set<string>();
+  private pendingSubjectCodes = new Set<string>();
   private pendingExplanationIds = new Set<string>();
   private pendingScoreTryoutIds = new Set<string>();
   private focusSyncHandler: (() => void) | null = null;
@@ -1023,6 +1024,9 @@ export class DatabaseService {
 
         this.state.subjects = this.state.subjects.filter(s => {
           const codeKey = (s.code || '').toLowerCase().trim();
+          if (this.pendingSubjectCodes.has(codeKey)) {
+            return true;
+          }
           if (deletedSubjCodes.has(codeKey) || (validCloudSubjects.length > 0 && !cloudSubjCodes.has(codeKey))) {
             removedSubjIds.push(s.id);
             if (s.code) removedSubjCodes.push(s.code);
@@ -3775,11 +3779,16 @@ export class DatabaseService {
   }
   public addSubject(subj: Omit<Subject, 'id'>, currentUser: any): Subject {
     this.assertAdmin(currentUser, 'CREATE_SUBJECT');
-    this.removeDeletedSubjectCode(subj.code);
-    if (this.state.subjects.some(s => s.code.toLowerCase() === subj.code.trim().toLowerCase())) {
-      throw new Error(`Validasi Gagal: Kode mata pelajaran '${subj.code}' sudah digunakan.`);
+    const cleanCode = subj.code.trim().toUpperCase();
+    const cleanName = subj.name.trim();
+    if (!cleanCode || cleanCode.length > 20) {
+      throw new Error('Validasi Gagal: Kode mata pelajaran wajib diisi dan maksimal 20 karakter.');
     }
-    const newSubj: Subject = { ...subj, id: generateUuid() };
+    this.removeDeletedSubjectCode(cleanCode);
+    if (this.state.subjects.some(s => s.code.toLowerCase() === cleanCode.toLowerCase())) {
+      throw new Error(`Validasi Gagal: Kode mata pelajaran '${cleanCode}' sudah digunakan.`);
+    }
+    const newSubj: Subject = { ...subj, code: cleanCode, name: cleanName, id: generateUuid() };
     this.state.subjects.push(newSubj);
     this.logAudit(currentUser, 'CREATE_SUBJECT', 'SUBJECT', `Menambahkan mata pelajaran: ${newSubj.name} (${newSubj.code})`);
     this.persistState();
@@ -3787,6 +3796,8 @@ export class DatabaseService {
     // Cloud sync: pertahankan UUID lokal saat insert, atau selaraskan jika mapel berkode sama sudah ada di cloud
     if (this.supabaseSyncEnabled) {
       const localId = newSubj.id;
+      const codeKey = cleanCode.toLowerCase();
+      this.pendingSubjectCodes.add(codeKey);
       sdb.syncSubject(newSubj)
         .then(canonicalId => {
           if (canonicalId && canonicalId !== localId) {
@@ -3795,7 +3806,10 @@ export class DatabaseService {
             this.notifyListeners();
           }
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => {
+          this.pendingSubjectCodes.delete(codeKey);
+        });
     }
     return newSubj;
   }
