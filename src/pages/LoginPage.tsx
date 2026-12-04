@@ -229,9 +229,9 @@ export const LoginPage: React.FC<LoginPageProps> = ({
                     <p className="text-[10px] text-slate-500 dark:text-slate-400">
                       {monitoringConfig.targetType === 'EXAM_PACKAGE'
                         ? (monitoringConfig.targetId === 'ALL_SAT' || (monitoringConfig.targetPackageIds && monitoringConfig.targetPackageIds.length > 1)
-                            ? 'SAT Terpadu (Serentak Kelas 7, 8, 9) · Cek progres real-time'
-                            : (monitoringConfig.targetId === 'ALL_SAS' ? 'SAS Terpadu · Cek progres real-time' : 'Paket Ujian SAT · Cek kehadiran & progres siswa real-time'))
-                        : `Siklus ${monitoringConfig.targetId} · Cek kehadiran & progres siswa`}
+                            ? 'SAT Terpadu (Serentak Kelas 7, 8, 9) · Cek status pengerjaan real-time'
+                            : (monitoringConfig.targetId === 'ALL_SAS' ? 'SAS Terpadu · Cek status pengerjaan real-time' : 'Paket Ujian SAT · Cek status pengerjaan siswa real-time'))
+                        : `Siklus ${monitoringConfig.targetId} · Cek status pengerjaan siswa (sudah / belum)`}
                     </p>
                   </div>
                 </div>

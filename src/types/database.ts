@@ -477,6 +477,10 @@ export interface LiveMonitoringConfig {
   targetPackageIds?: string[]; // array of package IDs when monitoring multiple packages (e.g. SAT Kelas 7, 8, 9)
   hideScores: boolean;
   allowExcelExport?: boolean;
+  /** Hash SHA-256 ter-salt dari Kode Akses Khusus Guru (untuk membuka nilai & Excel bernilai di /rekap saat hideScores aktif) */
+  teacherAccessCodeHash?: string;
+  /** Versi rotasi kode akses guru — berubah tiap Admin ganti kode agar sesi lama otomatis terkunci kembali */
+  teacherAccessVersion?: string;
   lastUpdated?: string;
 }
 

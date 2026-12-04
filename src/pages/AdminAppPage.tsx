@@ -6,7 +6,7 @@ import {
   Layers, ChevronLeft, ChevronRight, Check, AlertTriangle,
   FileSpreadsheet, Sparkles, Download, Upload, UserPlus,
   Award, FileText, ArrowRight, FolderKanban, ChevronDown, ChevronUp, Cloud, Key,
-  Radio, EyeOff, ExternalLink, LogIn, Save, CheckCheck
+  Radio, EyeOff, Eye, Lock, ExternalLink, LogIn, Save, CheckCheck
 } from 'lucide-react';
 import { dbService } from '../services/database';
 import { authService } from '../services/auth';
@@ -15,6 +15,7 @@ import {
   AuditLog, Role, ExamPackage, LiveMonitoringConfig
 } from '../types/database';
 import { getDynamicTryoutStageOptions } from '../utils/tryoutGroupUtils';
+import { generateTeacherAccessVersion, hashTeacherAccessCode } from '../utils/monitoringAccessUtils';
 import { ExamPackagesSection } from '../components/admin/ExamPackagesSection';
 import { GoogleFormIntegrationSection } from '../components/admin/GoogleFormIntegrationSection';
 import * as XLSX from 'xlsx';
@@ -82,6 +83,9 @@ export const AdminAppPage: React.FC<AdminAppPageProps> = ({ currentUser, onNavig
   const [examPackages, setExamPackages] = useState<ExamPackage[]>(() => dbService.getExamPackages());
   const [monitoringConfig, setMonitoringConfig] = useState<LiveMonitoringConfig>(() => dbService.getLiveMonitoringConfig());
   const [draftMonitoringConfig, setDraftMonitoringConfig] = useState<LiveMonitoringConfig>(() => dbService.getLiveMonitoringConfig());
+  const [draftTeacherAccessCode, setDraftTeacherAccessCode] = useState<string>('');
+  const [showDraftTeacherCode, setShowDraftTeacherCode] = useState<boolean>(false);
+  const [removeTeacherAccessCode, setRemoveTeacherAccessCode] = useState<boolean>(false);
   const [isSavingMonitoring, setIsSavingMonitoring] = useState<boolean>(false);
   const [lastSavedMonitoringTime, setLastSavedMonitoringTime] = useState<string>('');
 
@@ -229,16 +233,37 @@ export const AdminAppPage: React.FC<AdminAppPageProps> = ({ currentUser, onNavig
       draftMonitoringConfig.targetId !== monitoringConfig.targetId ||
       draftMonitoringConfig.hideScores !== monitoringConfig.hideScores ||
       Boolean(draftMonitoringConfig.allowExcelExport) !== Boolean(monitoringConfig.allowExcelExport) ||
-      JSON.stringify(draftMonitoringConfig.targetPackageIds || []) !== JSON.stringify(monitoringConfig.targetPackageIds || [])
+      JSON.stringify(draftMonitoringConfig.targetPackageIds || []) !== JSON.stringify(monitoringConfig.targetPackageIds || []) ||
+      Boolean(draftTeacherAccessCode.trim()) ||
+      removeTeacherAccessCode
     );
-  }, [draftMonitoringConfig, monitoringConfig]);
+  }, [draftMonitoringConfig, monitoringConfig, draftTeacherAccessCode, removeTeacherAccessCode]);
 
   const handleSaveMonitoringConfig = () => {
+    const trimmedCode = draftTeacherAccessCode.trim();
+    if (!removeTeacherAccessCode && trimmedCode && trimmedCode.length < 4) {
+      triggerToast('Kode Akses Guru minimal 4 karakter agar tidak mudah ditebak siswa.');
+      return;
+    }
+
     setIsSavingMonitoring(true);
     try {
-      const updated = dbService.updateLiveMonitoringConfig(draftMonitoringConfig, currentUser);
+      const configToSave: LiveMonitoringConfig = { ...draftMonitoringConfig };
+      if (removeTeacherAccessCode) {
+        configToSave.teacherAccessCodeHash = undefined;
+        configToSave.teacherAccessVersion = undefined;
+      } else if (trimmedCode) {
+        const version = generateTeacherAccessVersion();
+        configToSave.teacherAccessCodeHash = hashTeacherAccessCode(trimmedCode, version);
+        configToSave.teacherAccessVersion = version;
+      }
+
+      const updated = dbService.updateLiveMonitoringConfig(configToSave, currentUser);
       setMonitoringConfig(updated);
       setDraftMonitoringConfig(updated);
+      setDraftTeacherAccessCode('');
+      setRemoveTeacherAccessCode(false);
+      setShowDraftTeacherCode(false);
       const timeStr = new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
       setLastSavedMonitoringTime(timeStr);
 
@@ -2863,40 +2888,129 @@ export const AdminAppPage: React.FC<AdminAppPageProps> = ({ currentUser, onNavig
                   </div>
                 </div>
 
-                {/* Saklar 2: Sensor Nilai Siswa */}
-                <div className="p-4 bg-slate-50 dark:bg-slate-950 rounded-xl border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4">
-                  <div className="space-y-0.5">
-                    <div className="flex items-center gap-2">
-                      <EyeOff className="w-4 h-4 text-amber-600 dark:text-amber-400" />
-                      <h4 className="text-xs font-bold text-slate-900 dark:text-slate-100">
-                        Mode Sensor Nilai Siswa (Sembunyikan Angka Nilai)
-                      </h4>
+                {/* Saklar 2: Sensor Nilai Siswa + Kode Akses Khusus Guru */}
+                <div className="p-4 bg-slate-50 dark:bg-slate-950 rounded-xl border border-slate-200 dark:border-slate-800 space-y-4">
+                  <div className="flex items-center justify-between gap-4">
+                    <div className="space-y-0.5">
+                      <div className="flex items-center gap-2">
+                        <EyeOff className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+                        <h4 className="text-xs font-bold text-slate-900 dark:text-slate-100">
+                          Mode Sensor Nilai Siswa (Sembunyikan Angka Nilai dari Siswa)
+                        </h4>
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                        {draftMonitoringConfig.hideScores ? (
+                          <span className="flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400 font-medium">
+                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                            <span><strong>AKTIF:</strong> Pengunjung umum/siswa hanya melihat status pengerjaan (Sudah Selesai / Belum Mengerjakan). Angka nilai dirahasiakan.</span>
+                          </span>
+                        ) : (
+                          <span className="flex items-center gap-1.5 text-amber-600 dark:text-amber-400 font-medium">
+                            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                            <span><strong>TERBUKA:</strong> Angka nilai siswa (0–100) dapat dilihat oleh siapa saja di halaman publik.</span>
+                          </span>
+                        )}
+                      </div>
                     </div>
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                      {draftMonitoringConfig.hideScores ? (
-                        <span className="flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400 font-medium">
-                          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                          <span><strong>AKTIF:</strong> Hanya menampilkan status pengerjaan (Sudah Selesai / Belum Mengerjakan). Angka nilai dirahasiakan.</span>
+                    <label className="relative inline-flex items-center cursor-pointer shrink-0">
+                      <input
+                        type="checkbox"
+                        checked={draftMonitoringConfig.hideScores}
+                        onChange={e => {
+                          setDraftMonitoringConfig(prev => ({ ...prev, hideScores: e.target.checked }));
+                        }}
+                        className="sr-only peer"
+                      />
+                      <div className="w-11 h-6 bg-slate-200 peer-focus:outline-none rounded-full peer dark:bg-slate-700 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-slate-600 peer-checked:bg-amber-600"></div>
+                    </label>
+                  </div>
+
+                  {/* Sub-panel: Kode Akses Khusus Guru di /rekap */}
+                  <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2.5">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <Key className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                        <span className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                          Kode Akses Khusus Guru (Halaman /rekap)
+                        </span>
+                      </div>
+                      {removeTeacherAccessCode ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 dark:bg-amber-950/70 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800 w-fit">
+                          Kode akan dihapus saat disimpan
+                        </span>
+                      ) : draftTeacherAccessCode.trim() ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-100 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 w-fit">
+                          Kode baru siap diterapkan
+                        </span>
+                      ) : monitoringConfig.teacherAccessCodeHash ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 dark:bg-emerald-950/70 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 w-fit">
+                          <Lock className="w-3 h-3" />
+                          Aktif (tersimpan aman sebagai hash)
                         </span>
                       ) : (
-                        <span className="flex items-center gap-1.5 text-amber-600 dark:text-amber-400 font-medium">
-                          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                          <span><strong>TERBUKA:</strong> Angka nilai siswa (0–100) dapat dilihat oleh siapa saja di halaman publik.</span>
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-slate-200/70 dark:bg-slate-800 text-slate-600 dark:text-slate-400 w-fit">
+                          Belum diatur
                         </span>
                       )}
                     </div>
+
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                      Dengan kode ini, guru tanpa akun tetap bisa melihat angka nilai dan mengunduh Excel lengkap dengan nilai di halaman <span className="font-mono font-semibold">/rekap</span> meskipun Mode Sensor Nilai sedang aktif untuk siswa.
+                    </p>
+
+                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                      <div className="relative flex-1">
+                        <input
+                          type={showDraftTeacherCode ? 'text' : 'password'}
+                          value={draftTeacherAccessCode}
+                          disabled={removeTeacherAccessCode}
+                          onChange={e => {
+                            setDraftTeacherAccessCode(e.target.value);
+                            if (removeTeacherAccessCode) setRemoveTeacherAccessCode(false);
+                          }}
+                          placeholder={
+                            monitoringConfig.teacherAccessCodeHash
+                              ? 'Ketik kode baru untuk mengganti kode lama (min. 4 karakter)...'
+                              : 'Buat kode akses guru (mis. GURU2026, min. 4 karakter)...'
+                          }
+                          autoComplete="new-password"
+                          className="w-full pl-3 pr-9 py-2 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-lg text-xs font-semibold text-slate-900 dark:text-slate-100 placeholder:text-slate-400 disabled:opacity-50"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowDraftTeacherCode(prev => !prev)}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                          title={showDraftTeacherCode ? 'Sembunyikan karakter kode' : 'Tampilkan karakter kode'}
+                        >
+                          {showDraftTeacherCode ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        </button>
+                      </div>
+
+                      {monitoringConfig.teacherAccessCodeHash && (
+                        removeTeacherAccessCode ? (
+                          <button
+                            type="button"
+                            onClick={() => setRemoveTeacherAccessCode(false)}
+                            className="px-3 py-2 bg-slate-200 hover:bg-slate-300 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-lg text-xs font-semibold transition-colors cursor-pointer shrink-0"
+                          >
+                            Urungkan Hapus
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRemoveTeacherAccessCode(true);
+                              setDraftTeacherAccessCode('');
+                            }}
+                            className="px-3 py-2 bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/50 dark:hover:bg-rose-900/60 text-rose-600 dark:text-rose-400 border border-rose-200 dark:border-rose-800 rounded-lg text-xs font-semibold transition-colors cursor-pointer shrink-0 inline-flex items-center justify-center gap-1"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>Hapus Kode</span>
+                          </button>
+                        )
+                      )}
+                    </div>
                   </div>
-                  <label className="relative inline-flex items-center cursor-pointer shrink-0">
-                    <input
-                      type="checkbox"
-                      checked={draftMonitoringConfig.hideScores}
-                      onChange={e => {
-                        setDraftMonitoringConfig(prev => ({ ...prev, hideScores: e.target.checked }));
-                      }}
-                      className="sr-only peer"
-                    />
-                    <div className="w-11 h-6 bg-slate-200 peer-focus:outline-none rounded-full peer dark:bg-slate-700 peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all dark:border-slate-600 peer-checked:bg-amber-600"></div>
-                  </label>
                 </div>
 
                 {/* Saklar 3: Izinkan Export / Print Excel */}
@@ -2905,7 +3019,7 @@ export const AdminAppPage: React.FC<AdminAppPageProps> = ({ currentUser, onNavig
                     <div className="flex items-center gap-2">
                       <FileSpreadsheet className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
                       <h4 className="text-xs font-bold text-slate-900 dark:text-slate-100">
-                        Izinkan Tombol Export / Print Excel di Halaman Monitoring
+                        Izinkan Tombol Export Excel di Halaman Monitoring
                       </h4>
                     </div>
                     <div className="text-[11px] text-slate-500 dark:text-slate-400">
@@ -2913,14 +3027,18 @@ export const AdminAppPage: React.FC<AdminAppPageProps> = ({ currentUser, onNavig
                         <span className="flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400 font-medium">
                           <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                           <span>
-                            <strong>AKTIF:</strong> Pengunjung halaman <span className="font-mono">/rekap</span> dapat mengunduh laporan Excel sesuai filter yang sedang diterapkan
-                            {draftMonitoringConfig.hideScores ? ' (kolom nilai tetap disensor).' : '.'}
+                            <strong>AKTIF:</strong>{' '}
+                            {draftMonitoringConfig.hideScores
+                              ? (Boolean(draftTeacherAccessCode.trim()) || (Boolean(monitoringConfig.teacherAccessCodeHash) && !removeTeacherAccessCode)
+                                  ? 'Tombol Export Excel di /rekap terkunci dengan Kode Akses Guru (siswa tidak bisa mengunduh; guru yang memasukkan kode mendapat Excel lengkap dengan nilai).'
+                                  : 'Mode Sensor Nilai aktif tanpa Kode Guru — siswa/pengunjung publik tidak dapat mengunduh Excel bernilai.')
+                              : 'Pengunjung halaman /rekap dapat mengunduh laporan Excel lengkap dengan nilai sesuai filter aktif.'}
                           </span>
                         </span>
                       ) : (
                         <span className="flex items-center gap-1.5 text-slate-500 dark:text-slate-400 font-medium">
                           <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                          <span><strong>NONAKTIF:</strong> Tombol unduh Excel disembunyikan dari halaman pemantauan publik.</span>
+                          <span><strong>NONAKTIF:</strong> Tombol unduh Excel disembunyikan dari halaman pemantauan.</span>
                         </span>
                       )}
                     </div>

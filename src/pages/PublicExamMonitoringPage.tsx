@@ -1,16 +1,25 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import {
   GraduationCap, RefreshCw, Search, Filter, CheckCircle2,
-  Clock, AlertCircle, ArrowUpDown, ChevronDown, Lock,
-  Sparkles, Users, Award, BookOpen, ArrowLeft, EyeOff,
+  Clock, AlertCircle, ArrowUpDown, ChevronDown, Lock, Unlock,
+  Sparkles, Users, Award, BookOpen, ArrowLeft, EyeOff, Eye, Key,
   Check, School, ShieldAlert, BarChart3, Calendar, X,
   LayoutGrid, Table, FileSpreadsheet, AlertTriangle, Wifi, Download
 } from 'lucide-react';
 import { dbService } from '../services/database';
+import { authService } from '../services/auth';
 import { ExportService } from '../services/export';
 import { GoogleIntegrationService } from '../services/googleIntegration';
 import { useToast } from '../hooks/useToast';
 import { LiveMonitoringPayload, StudentMonitoringItem, MonitoringSubjectItem } from '../types/database';
+import {
+  verifyTeacherAccessCode,
+  getStoredTeacherUnlockSession,
+  saveTeacherUnlockSession,
+  clearTeacherUnlockSession,
+  getStoredTeacherScreenMask,
+  saveTeacherScreenMask,
+} from '../utils/monitoringAccessUtils';
 
 interface PublicExamMonitoringPageProps {
   onNavigate?: (path: string) => void;
@@ -60,10 +69,45 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
   const [liveSheetBySubject, setLiveSheetBySubject] = useState<Record<string, LiveSheetSubjectState>>({});
   const [showSheetDiagnostics, setShowSheetDiagnostics] = useState(false);
   const [isExportingExcel, setIsExportingExcel] = useState(false);
+  const [currentUser, setCurrentUser] = useState(() => authService.getCurrentUser());
+  const [unlockRevision, setUnlockRevision] = useState(0);
+  const [screenMaskScores, setScreenMaskScores] = useState<boolean>(() => getStoredTeacherScreenMask());
+  const [isTeacherCodeModalOpen, setIsTeacherCodeModalOpen] = useState(false);
+  const [teacherCodeInput, setTeacherCodeInput] = useState('');
+  const [showTeacherCodeInput, setShowTeacherCodeInput] = useState(false);
+  const [teacherCodeError, setTeacherCodeError] = useState('');
+  const [pendingTeacherAction, setPendingTeacherAction] = useState<'VIEW_ONLY' | 'EXPORT_EXCEL'>('VIEW_ONLY');
   const { toast } = useToast();
   const selectedSubjectIdRef = useRef<string>(selectedSubjectId);
   const syncInFlightRef = useRef<boolean>(false);
   const lastCloudPullAtRef = useRef<number>(0);
+
+  useEffect(() => {
+    return authService.subscribe(user => {
+      setCurrentUser(user);
+    });
+  }, []);
+
+  const hasTeacherAccessCode = Boolean(
+    payload.config.teacherAccessCodeHash && payload.config.teacherAccessVersion
+  );
+  const isCodeUnlocked = useMemo(
+    () =>
+      getStoredTeacherUnlockSession(
+        payload.config.teacherAccessCodeHash,
+        payload.config.teacherAccessVersion
+      ),
+    [payload.config.teacherAccessCodeHash, payload.config.teacherAccessVersion, unlockRevision]
+  );
+  const isStaffSession = Boolean(
+    currentUser &&
+      (currentUser.role === 'ADMIN' ||
+        currentUser.role === 'GURU' ||
+        currentUser.role === 'WALI_KELAS')
+  );
+  const isTeacherAuthorized = !payload.config.hideScores || isCodeUnlocked || isStaffSession;
+  const shouldHideScoresOnScreen =
+    payload.config.hideScores && (!isTeacherAuthorized || screenMaskScores);
 
   useEffect(() => {
     selectedSubjectIdRef.current = selectedSubjectId;
@@ -414,33 +458,38 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
       list = list.filter(s => !s.isSubmitted);
     }
 
-    // Sorting
+    // Sorting (saat nilai disembunyikan di layar, cegah pengurutan berdasar skor agar peringkat tidak terbaca)
+    const effectiveSortBy: SortByType =
+      shouldHideScoresOnScreen && (sortBy === 'SCORE_DESC' || sortBy === 'SCORE_ASC')
+        ? 'CLASS_ASC'
+        : sortBy;
+
     return [...list].sort((a, b) => {
-      if (sortBy === 'NAME_ASC') {
+      if (effectiveSortBy === 'NAME_ASC') {
         return a.name.localeCompare(b.name);
       }
-      if (sortBy === 'CLASS_ASC') {
+      if (effectiveSortBy === 'CLASS_ASC') {
         const classComp = a.className.localeCompare(b.className);
         return classComp !== 0 ? classComp : a.name.localeCompare(b.name);
       }
-      if (sortBy === 'SCORE_DESC') {
+      if (effectiveSortBy === 'SCORE_DESC') {
         const scA = typeof a.score === 'number' ? a.score : -1;
         const scB = typeof b.score === 'number' ? b.score : -1;
         return scB - scA;
       }
-      if (sortBy === 'SCORE_ASC') {
+      if (effectiveSortBy === 'SCORE_ASC') {
         const scA = typeof a.score === 'number' ? a.score : 9999;
         const scB = typeof b.score === 'number' ? b.score : 9999;
         return scA - scB;
       }
-      if (sortBy === 'TIME_DESC') {
+      if (effectiveSortBy === 'TIME_DESC') {
         const timeA = a.submittedAt ? new Date(a.submittedAt).getTime() : 0;
         const timeB = b.submittedAt ? new Date(b.submittedAt).getTime() : 0;
         return timeB - timeA;
       }
       return 0;
     });
-  }, [scopedStudents, searchQuery, statusFilter, sortBy]);
+  }, [scopedStudents, searchQuery, statusFilter, sortBy, shouldHideScoresOnScreen]);
 
   // If portal is disabled by admin
   if (!payload.config.isEnabled) {
@@ -476,8 +525,8 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
   const currentCompletionPercentage = scopedSummary.completionPercentage;
   const isInitialLoading = (payload.isLoading || payload.subjects.length === 0) && payload.students.length === 0;
 
-  const handleExportExcel = () => {
-    if (!payload.config.allowExcelExport || filteredStudents.length === 0 || isExportingExcel) return;
+  const performExcelExport = (exportHideScores: boolean) => {
+    if (filteredStudents.length === 0 || isExportingExcel) return;
     setIsExportingExcel(true);
     try {
       const statusLabelMap: Record<StatusFilterType, string> = {
@@ -485,6 +534,10 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
         SUBMITTED: 'Sudah Selesai',
         UNSUBMITTED: 'Belum Mengerjakan',
       };
+      const effectiveSortForLabel: SortByType =
+        exportHideScores && (sortBy === 'SCORE_DESC' || sortBy === 'SCORE_ASC')
+          ? 'CLASS_ASC'
+          : sortBy;
       const sortLabelMap: Record<SortByType, string> = {
         CLASS_ASC: 'Kelas & Nama',
         NAME_ASC: 'Nama Siswa (A-Z)',
@@ -499,7 +552,7 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
         subjectName: activeSubjectObj?.name || 'Semua Mapel',
         subjectCode: activeSubjectObj?.code,
         students: filteredStudents,
-        hideScores: payload.config.hideScores,
+        hideScores: exportHideScores,
         dataSourceLabel: useActiveLive
           ? `Live Google Spreadsheet (${activeLiveState?.fetchedAt || '-'})`
           : `Cloud Sync (${lastCloudSyncAt || payload.lastSyncedAt})`,
@@ -507,7 +560,7 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
           scopeLabel,
           statusLabel: statusLabelMap[statusFilter],
           searchQuery,
-          sortLabel: sortLabelMap[sortBy],
+          sortLabel: sortLabelMap[effectiveSortForLabel],
         },
         schoolProfile,
       });
@@ -520,6 +573,84 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
       toast.error('Gagal Export Excel', err?.message || 'Terjadi kesalahan saat membuat file Excel.');
     } finally {
       setIsExportingExcel(false);
+    }
+  };
+
+  const openTeacherCodeModal = (action: 'VIEW_ONLY' | 'EXPORT_EXCEL') => {
+    setPendingTeacherAction(action);
+    setTeacherCodeInput('');
+    setTeacherCodeError('');
+    setShowTeacherCodeInput(false);
+    setIsTeacherCodeModalOpen(true);
+  };
+
+  const handleExportExcel = () => {
+    if (!payload.config.allowExcelExport || filteredStudents.length === 0 || isExportingExcel) return;
+    if (payload.config.hideScores && !isTeacherAuthorized) {
+      if (hasTeacherAccessCode) {
+        openTeacherCodeModal('EXPORT_EXCEL');
+      } else {
+        toast.warning(
+          'Export Excel Terkunci',
+          'Mode Sensor Nilai aktif tanpa Kode Akses Guru. Hubungi Administrator untuk mengaktifkan Kode Akses Guru.'
+        );
+      }
+      return;
+    }
+    performExcelExport(false);
+  };
+
+  const handleSubmitTeacherCode = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!hasTeacherAccessCode) {
+      setTeacherCodeError('Kode Akses Guru belum diatur oleh Administrator.');
+      return;
+    }
+    const ok = verifyTeacherAccessCode(
+      teacherCodeInput,
+      payload.config.teacherAccessCodeHash,
+      payload.config.teacherAccessVersion
+    );
+    if (!ok) {
+      setTeacherCodeError('Kode akses salah. Pastikan tidak ada spasi berlebih dan sesuai dengan kode dari Admin.');
+      return;
+    }
+
+    saveTeacherUnlockSession(
+      payload.config.teacherAccessCodeHash!,
+      payload.config.teacherAccessVersion!
+    );
+    setUnlockRevision(prev => prev + 1);
+    setIsTeacherCodeModalOpen(false);
+    setTeacherCodeInput('');
+    setTeacherCodeError('');
+
+    if (pendingTeacherAction === 'EXPORT_EXCEL') {
+      performExcelExport(false);
+    } else {
+      toast.success(
+        'Mode Guru Aktif',
+        'Nilai siswa dan unduhan Excel lengkap dengan nilai sekarang terbuka untuk sesi Anda.'
+      );
+    }
+  };
+
+  const handleLockTeacherMode = () => {
+    clearTeacherUnlockSession();
+    setScreenMaskScores(false);
+    setUnlockRevision(prev => prev + 1);
+    if (sortBy === 'SCORE_DESC' || sortBy === 'SCORE_ASC') {
+      setSortBy('CLASS_ASC');
+    }
+    toast.info('Mode Guru Dikunci', 'Nilai siswa kembali disembunyikan pada perangkat ini.');
+  };
+
+  const handleToggleScreenMask = () => {
+    const next = !screenMaskScores;
+    setScreenMaskScores(next);
+    saveTeacherScreenMask(next);
+    if (next && (sortBy === 'SCORE_DESC' || sortBy === 'SCORE_ASC')) {
+      setSortBy('CLASS_ASC');
     }
   };
 
@@ -569,8 +700,54 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
             </div>
           </div>
 
-          {/* Action Header: Back to login & Refresh button */}
-          <div className="flex items-center gap-2 shrink-0 w-full sm:w-auto">
+          {/* Action Header: Teacher Unlock/Lock, Refresh & Back to login */}
+          <div className="flex items-center gap-2 shrink-0 w-full sm:w-auto flex-wrap">
+            {payload.config.hideScores && !isTeacherAuthorized && hasTeacherAccessCode && (
+              <button
+                type="button"
+                onClick={() => openTeacherCodeModal('VIEW_ONLY')}
+                className="flex-1 sm:flex-none justify-center px-3.5 py-2 bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/60 dark:hover:bg-amber-900/60 text-amber-700 dark:text-amber-300 border border-amber-300 dark:border-amber-800 text-xs font-bold rounded-xl transition-all flex items-center gap-1.5 cursor-pointer"
+                title="Khusus Guru: masukkan Kode Akses Guru untuk melihat nilai & mengunduh Excel bernilai"
+              >
+                <Key className="w-3.5 h-3.5 shrink-0" />
+                <span>Akses Nilai Guru</span>
+              </button>
+            )}
+
+            {payload.config.hideScores && isTeacherAuthorized && (
+              <>
+                <button
+                  type="button"
+                  onClick={handleToggleScreenMask}
+                  className={`flex-1 sm:flex-none justify-center px-3 py-2 text-xs font-semibold rounded-xl border transition-all flex items-center gap-1.5 cursor-pointer ${
+                    screenMaskScores
+                      ? 'bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border-amber-300 dark:border-amber-800'
+                      : 'bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
+                  }`}
+                  title={
+                    screenMaskScores
+                      ? 'Tampilkan kembali angka nilai di layar (hasil unduhan Excel tetap menyertakan nilai)'
+                      : 'Sembunyikan angka nilai di layar saat proyektor/dilihat siswa (Excel tetap menyertakan nilai)'
+                  }
+                >
+                  {screenMaskScores ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
+                  <span>{screenMaskScores ? 'Tampilkan di Layar' : 'Samarkan Layar'}</span>
+                </button>
+
+                {isCodeUnlocked && !isStaffSession && (
+                  <button
+                    type="button"
+                    onClick={handleLockTeacherMode}
+                    className="px-3 py-2 bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/50 dark:hover:bg-rose-900/60 text-rose-600 dark:text-rose-300 border border-rose-200 dark:border-rose-800 text-xs font-semibold rounded-xl transition-all flex items-center gap-1.5 cursor-pointer"
+                    title="Kunci kembali Mode Guru pada perangkat ini"
+                  >
+                    <Lock className="w-3.5 h-3.5" />
+                    <span>Kunci</span>
+                  </button>
+                )}
+              </>
+            )}
+
             <button
               onClick={handleManualRefresh}
               disabled={isRefreshing || isInitialLoading}
@@ -596,6 +773,23 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
             </button>
           </div>
         </div>
+
+        {/* ========================================================= */}
+        {/* BANNER STATUS MODE GURU (SAAT SENSOR PUBLIK AKTIF) */}
+        {/* ========================================================= */}
+        {payload.config.hideScores && isTeacherAuthorized && (
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-4 py-2.5 bg-emerald-50/90 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded-2xl text-xs">
+            <div className="flex items-center gap-2 text-emerald-800 dark:text-emerald-200">
+              <Unlock className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+              <span>
+                <strong>Mode Guru Aktif:</strong>{' '}
+                {screenMaskScores
+                  ? 'Angka nilai disamarkan di layar perangkat ini, namun unduhan Excel tetap lengkap dengan nilai. Untuk siswa/publik nilai tetap dirahasiakan.'
+                  : 'Anda dapat melihat angka nilai dan mengunduh Excel bernilai di sesi ini. Pengunjung siswa/publik tetap hanya melihat status pengerjaan.'}
+              </span>
+            </div>
+          </div>
+        )}
 
         {/* ========================================================= */}
         {/* ACTIVE SCOPE BANNER (IF FILTERED BY CLASS OR GRADE) */}
@@ -738,7 +932,7 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
                   <div className="h-3 w-28 bg-slate-100 dark:bg-slate-800/60 rounded animate-pulse" />
                 </div>
               </div>
-            ) : payload.config.hideScores ? (
+            ) : shouldHideScoresOnScreen ? (
               <div>
                 <p className="text-[11px] font-bold uppercase tracking-wider text-amber-700 dark:text-amber-400">
                   Mode Privasi Nilai
@@ -747,9 +941,19 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
                   <Lock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
                   Angka Dirahasiakan
                 </p>
-                <p className="text-[10px] text-slate-400 dark:text-slate-500 mt-0.5">
-                  Status pengerjaan saja
-                </p>
+                {hasTeacherAccessCode && !isTeacherAuthorized ? (
+                  <button
+                    type="button"
+                    onClick={() => openTeacherCodeModal('VIEW_ONLY')}
+                    className="text-[10px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline mt-0.5 cursor-pointer text-left"
+                  >
+                    Buka dengan Kode Guru →
+                  </button>
+                ) : (
+                  <p className="text-[10px] text-slate-400 dark:text-slate-500 mt-0.5">
+                    {screenMaskScores ? 'Disamarkan di layar' : 'Status pengerjaan saja'}
+                  </p>
+                )}
               </div>
             ) : (
               <div className="min-w-0 pr-2">
@@ -765,7 +969,7 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
               </div>
             )}
             <div className="w-10 h-10 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 flex items-center justify-center shrink-0">
-              {payload.config.hideScores ? (
+              {shouldHideScoresOnScreen ? (
                 <EyeOff className="w-5 h-5 text-amber-600 dark:text-amber-400" />
               ) : (
                 <Award className="w-5 h-5" />
@@ -1048,7 +1252,7 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
                 <option value="CLASS_ASC">Urut: Kelas &amp; Nama</option>
                 <option value="NAME_ASC">Urut: Nama Siswa (A - Z)</option>
                 <option value="TIME_DESC">Urut: Waktu Submit Terbaru</option>
-                {!payload.config.hideScores && (
+                {!shouldHideScoresOnScreen && (
                   <>
                     <option value="SCORE_DESC">Urut: Nilai Tertinggi ke Terendah</option>
                     <option value="SCORE_ASC">Urut: Nilai Terendah ke Tertinggi</option>
@@ -1103,17 +1307,37 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
                 <strong>{filteredStudents.length}</strong> / {scopedSummary.totalStudents} siswa
               </div>
 
-              {payload.config.allowExcelExport && (
+              {payload.config.allowExcelExport && (isTeacherAuthorized || hasTeacherAccessCode) && (
                 <button
                   type="button"
                   onClick={handleExportExcel}
                   disabled={isInitialLoading || filteredStudents.length === 0 || isExportingExcel}
-                  className="px-3 py-1.5 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs transition-all flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-                  title={`Unduh Excel untuk ${filteredStudents.length} siswa sesuai filter aktif (${scopeLabel})`}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold shadow-xs transition-all flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                    payload.config.hideScores && !isTeacherAuthorized
+                      ? 'bg-amber-600 hover:bg-amber-700 text-white'
+                      : 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                  }`}
+                  title={
+                    payload.config.hideScores && !isTeacherAuthorized
+                      ? 'Khusus Guru: masukkan Kode Akses Guru untuk mengunduh Excel lengkap dengan nilai'
+                      : `Unduh Excel bernilai untuk ${filteredStudents.length} siswa sesuai filter aktif (${scopeLabel})`
+                  }
                 >
-                  <FileSpreadsheet className="w-3.5 h-3.5 shrink-0" />
-                  <span>{isExportingExcel ? 'Memproses...' : `Export Excel (${filteredStudents.length})`}</span>
-                  <Download className="w-3 h-3 shrink-0 opacity-85" />
+                  {payload.config.hideScores && !isTeacherAuthorized ? (
+                    <Lock className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <FileSpreadsheet className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span>
+                    {isExportingExcel
+                      ? 'Memproses...'
+                      : payload.config.hideScores && !isTeacherAuthorized
+                      ? 'Export Excel (Kode Guru)'
+                      : `Export Excel (${filteredStudents.length})`}
+                  </span>
+                  {!(payload.config.hideScores && !isTeacherAuthorized) && (
+                    <Download className="w-3 h-3 shrink-0 opacity-85" />
+                  )}
                 </button>
               )}
 
@@ -1171,7 +1395,7 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
                     <th className="py-3 px-3 w-24 text-center">Kelas</th>
                     <th className="py-3 px-4 min-w-[170px]">Status Pengerjaan</th>
                     <th className="py-3 px-4 w-32 text-right">
-                      {payload.config.hideScores ? 'Nilai Siswa' : 'Skor Akhir'}
+                      {shouldHideScoresOnScreen ? 'Nilai Siswa' : 'Skor Akhir'}
                     </th>
                   </tr>
                 </thead>
@@ -1291,7 +1515,7 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
 
                           {/* 7. Nilai Siswa / Sensor Nilai */}
                           <td className="py-3 px-4 text-right">
-                            {payload.config.hideScores ? (
+                            {shouldHideScoresOnScreen ? (
                               <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-400 bg-slate-100 dark:bg-slate-800 px-2 py-0.5 rounded-md">
                                 <Lock className="w-3 h-3 text-slate-400" />
                                 Dirahasiakan
@@ -1445,7 +1669,7 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
                           </div>
 
                           <div>
-                            {payload.config.hideScores ? (
+                            {shouldHideScoresOnScreen ? (
                               <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-slate-400 bg-slate-100 dark:bg-slate-800 px-2 py-0.5 rounded-md">
                                 <Lock className="w-2.5 h-2.5 text-slate-400" />
                                 Dirahasiakan
@@ -1488,7 +1712,7 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
                 <CheckCircle2 className="w-3 h-3" /> Sudah Selesai
               </span>
               <span className="inline-flex items-center gap-1 text-rose-600 dark:text-rose-400 font-semibold">
-                <Clock className="w-3 h-3" /> Belum Masuk / Ujian
+                <Clock className="w-3 h-3" /> Belum Mengerjakan
               </span>
             </div>
             <div className="text-[11px] text-slate-400">
@@ -1498,6 +1722,104 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
         </div>
 
       </div>
+
+      {/* ========================================================= */}
+      {/* MODAL KODE AKSES KHUSUS GURU */}
+      {/* ========================================================= */}
+      {isTeacherCodeModalOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-md bg-white dark:bg-slate-900 rounded-3xl border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden">
+            <div className="p-5 sm:p-6 border-b border-slate-100 dark:border-slate-800 flex items-start justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
+                  <Key className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-black text-slate-900 dark:text-white">
+                    {pendingTeacherAction === 'EXPORT_EXCEL'
+                      ? 'Kode Akses Guru untuk Export Excel'
+                      : 'Masukkan Kode Akses Khusus Guru'}
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                    {pendingTeacherAction === 'EXPORT_EXCEL'
+                      ? 'Unduhan Excel menyertakan nilai lengkap dan hanya diperuntukkan bagi guru.'
+                      : 'Membuka angka nilai & unduhan Excel bernilai pada sesi browser Anda saja.'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsTeacherCodeModalOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                aria-label="Tutup modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSubmitTeacherCode} className="p-5 sm:p-6 space-y-4">
+              <div className="space-y-1.5">
+                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300">
+                  Kode Akses Guru
+                </label>
+                <div className="relative">
+                  <input
+                    type={showTeacherCodeInput ? 'text' : 'password'}
+                    value={teacherCodeInput}
+                    onChange={e => {
+                      setTeacherCodeInput(e.target.value);
+                      if (teacherCodeError) setTeacherCodeError('');
+                    }}
+                    placeholder="Masukkan kode akses dari Administrator..."
+                    autoFocus
+                    className="w-full pl-3.5 pr-10 py-2.5 bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl text-sm font-semibold text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowTeacherCodeInput(prev => !prev)}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                    title={showTeacherCodeInput ? 'Sembunyikan kode' : 'Lihat kode'}
+                  >
+                    {showTeacherCodeInput ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+                {teacherCodeError && (
+                  <p className="text-[11px] font-semibold text-rose-600 dark:text-rose-400 flex items-center gap-1 pt-0.5">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                    <span>{teacherCodeError}</span>
+                  </p>
+                )}
+              </div>
+
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                Siswa dan pengunjung lain di halaman <span className="font-mono font-semibold">/rekap</span> tetap hanya melihat status pengerjaan (Sudah Selesai / Belum Mengerjakan).
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setIsTeacherCodeModalOpen(false)}
+                  className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                >
+                  Batal
+                </button>
+                <button
+                  type="submit"
+                  disabled={!teacherCodeInput.trim()}
+                  className="px-4 py-2 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm transition-colors cursor-pointer disabled:opacity-50 inline-flex items-center gap-1.5"
+                >
+                  <Unlock className="w-3.5 h-3.5" />
+                  <span>
+                    {pendingTeacherAction === 'EXPORT_EXCEL'
+                      ? 'Buka & Unduh Excel'
+                      : 'Buka Nilai Guru'}
+                  </span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
