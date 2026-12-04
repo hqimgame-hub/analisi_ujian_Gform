@@ -1674,7 +1674,15 @@ export const ExamPackagesSection: React.FC<ExamPackagesSectionProps> = ({
 
                       <button
                         type="button"
-                        onClick={() => setFormShowInStudentPortal(prev => !prev)}
+                        onClick={() => {
+                          setFormShowInStudentPortal(prev => {
+                            const next = !prev;
+                            if (next && formStudentVisibleGrades.length === 0 && selectedGrades.length > 0) {
+                              setFormStudentVisibleGrades(selectedGrades);
+                            }
+                            return next;
+                          });
+                        }}
                         className={`px-3 py-1.5 rounded-xl text-[11px] font-bold border transition-colors cursor-pointer shrink-0 self-start sm:self-auto ${
                           formShowInStudentPortal
                             ? 'bg-emerald-600 text-white border-emerald-600'

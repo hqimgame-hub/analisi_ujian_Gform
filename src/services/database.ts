@@ -100,6 +100,7 @@ export class DatabaseService {
   private realtimeDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingTryoutIds = new Set<string>();
   private pendingPackageIds = new Set<string>();
+  private pendingTeacherNips = new Set<string>();
   private pendingExplanationIds = new Set<string>();
   private pendingScoreTryoutIds = new Set<string>();
   private focusSyncHandler: (() => void) | null = null;
@@ -842,10 +843,100 @@ export class DatabaseService {
   }
 
   /**
+   * Menyelaraskan seluruh referensi subjectId di memori ketika ID lokal mata pelajaran
+   * digantikan oleh ID kanonik dari Supabase.
+   */
+  private remapSubjectIdReferences(oldSubId: string, newSubId: string): boolean {
+    if (!oldSubId || !newSubId || oldSubId === newSubId) return false;
+    let touched = false;
+
+    (this.state.subjects || []).forEach(s => {
+      if (s.id === oldSubId) {
+        s.id = newSubId;
+        touched = true;
+      }
+    });
+    (this.state.tryouts || []).forEach(t => {
+      if (t.subjectId === oldSubId) {
+        t.subjectId = newSubId;
+        touched = true;
+      }
+      if ((t.scoringConfig as any)?._meta?.subjectId === oldSubId) {
+        (t.scoringConfig as any)._meta.subjectId = newSubId;
+        touched = true;
+      }
+      if (t.externalSubjectIds && t.externalSubjectIds.includes(oldSubId)) {
+        t.externalSubjectIds = t.externalSubjectIds.map(sid => (sid === oldSubId ? newSubId : sid));
+        touched = true;
+      }
+    });
+    (this.state.teachers || []).forEach(tch => {
+      if (tch.subjectPermissions && tch.subjectPermissions.includes(oldSubId)) {
+        tch.subjectPermissions = Array.from(
+          new Set(tch.subjectPermissions.map(sid => (sid === oldSubId ? newSubId : sid)))
+        );
+        touched = true;
+      }
+    });
+    (this.state.examPackages || []).forEach(pkg => {
+      if (Array.isArray(pkg.subjects)) {
+        pkg.subjects.forEach(ps => {
+          if (ps.subjectId === oldSubId) {
+            ps.subjectId = newSubId;
+            touched = true;
+          }
+        });
+      }
+    });
+    (this.state.tryoutSubjects || []).forEach(ts => {
+      if (ts.subjectId === oldSubId) {
+        ts.subjectId = newSubId;
+        touched = true;
+      }
+    });
+    (this.state.questions || []).forEach(q => {
+      if (q.subjectId === oldSubId) {
+        q.subjectId = newSubId;
+        touched = true;
+      }
+    });
+    (this.state.materials || []).forEach(m => {
+      if (m.subjectId === oldSubId) {
+        m.subjectId = newSubId;
+        touched = true;
+      }
+    });
+    (this.state.competencies || []).forEach(c => {
+      if (c.subjectId === oldSubId) {
+        c.subjectId = newSubId;
+        touched = true;
+      }
+    });
+    (this.state.explanations || []).forEach(ex => {
+      if (ex.subjectId === oldSubId) {
+        ex.subjectId = newSubId;
+        touched = true;
+      }
+    });
+    (this.state.scores || []).forEach(sc => {
+      if (sc.subjectScores && sc.subjectScores[oldSubId] !== undefined) {
+        if (sc.subjectScores[newSubId] === undefined) {
+          sc.subjectScores[newSubId] = sc.subjectScores[oldSubId];
+        }
+        delete sc.subjectScores[oldSubId];
+        touched = true;
+      }
+    });
+
+    return touched;
+  }
+
+  /**
    * Merge cloud state into local state, avoiding duplicate entries.
    */
   private mergeCloudState(cloud: SupabaseCoreState, reconcileScoresAndResponses = true): boolean {
     let changed = false;
+    const subjectIdRemap = new Map<string, string>();
 
     // Merge users (by email) — update existing too
     if (Array.isArray(cloud.users)) {
@@ -915,32 +1006,8 @@ export class DatabaseService {
           ) {
             this.state.subjects[idx] = { ...local, ...cloudSub };
             if (idDiff) {
-              (this.state.tryouts || []).forEach(t => {
-                if (t.subjectId === oldSubId) t.subjectId = cloudSub.id;
-                if (t.externalSubjectIds && t.externalSubjectIds.includes(oldSubId)) {
-                  t.externalSubjectIds = t.externalSubjectIds.map(sid => sid === oldSubId ? cloudSub.id : sid);
-                }
-              });
-              (this.state.teachers || []).forEach(tch => {
-                if (tch.subjectPermissions && tch.subjectPermissions.includes(oldSubId)) {
-                  tch.subjectPermissions = tch.subjectPermissions.map(sid => sid === oldSubId ? cloudSub.id : sid);
-                }
-              });
-              (this.state.questions || []).forEach(q => {
-                if (q.subjectId === oldSubId) q.subjectId = cloudSub.id;
-              });
-              (this.state.materials || []).forEach(m => {
-                if (m.subjectId === oldSubId) m.subjectId = cloudSub.id;
-              });
-              (this.state.competencies || []).forEach(c => {
-                if (c.subjectId === oldSubId) c.subjectId = cloudSub.id;
-              });
-              (this.state.scores || []).forEach(sc => {
-                if (sc.subjectScores && sc.subjectScores[oldSubId] !== undefined) {
-                  sc.subjectScores[cloudSub.id] = sc.subjectScores[oldSubId];
-                  delete sc.subjectScores[oldSubId];
-                }
-              });
+              subjectIdRemap.set(oldSubId, cloudSub.id);
+              this.remapSubjectIdReferences(oldSubId, cloudSub.id);
             }
             changed = true;
           }
@@ -1005,36 +1072,66 @@ export class DatabaseService {
     // Merge teachers (by nip) — update name/email/permissions/wali kelas if changed
     if (Array.isArray(cloud.teachers)) {
       cloud.teachers.forEach(cloudTeacher => {
+        const nipKey = (cloudTeacher.nip || '').trim();
+        if (nipKey && this.pendingTeacherNips.has(nipKey)) {
+          return;
+        }
+        const normalizedCloudSubPerms = Array.isArray(cloudTeacher.subjectPermissions)
+          ? Array.from(new Set(cloudTeacher.subjectPermissions.map(sid => subjectIdRemap.get(sid) || sid)))
+          : [];
+        const hadStaleCloudSubPerm =
+          JSON.stringify(normalizedCloudSubPerms) !== JSON.stringify(cloudTeacher.subjectPermissions || []);
+
         const idx = this.state.teachers.findIndex(t => t.nip === cloudTeacher.nip);
         if (idx === -1) {
-          this.state.teachers.push(cloudTeacher);
+          const addedTeacher: Teacher = {
+            ...cloudTeacher,
+            subjectPermissions: normalizedCloudSubPerms,
+          };
+          this.state.teachers.push(addedTeacher);
           changed = true;
+          if (hadStaleCloudSubPerm && this.supabaseSyncEnabled) {
+            const matchedU = (this.state.users || []).find(
+              u => u.id === addedTeacher.userId || (addedTeacher.email && u.email.toLowerCase() === addedTeacher.email.toLowerCase())
+            );
+            sdb.syncTeacher(addedTeacher, matchedU).catch(() => {});
+          }
         } else {
           const local = this.state.teachers[idx];
-          const remoteSubs = JSON.stringify(cloudTeacher.subjectPermissions || []);
+          const remoteSubs = JSON.stringify(normalizedCloudSubPerms);
           const localSubs = JSON.stringify(local.subjectPermissions || []);
           const remoteClasses = JSON.stringify(cloudTeacher.classPermissions || []);
           const localClasses = JSON.stringify(local.classPermissions || []);
+          const idDiff = Boolean(cloudTeacher.id && isValidUuid(cloudTeacher.id) && local.id !== cloudTeacher.id);
           const waliDiff =
             local.isWaliKelas !== cloudTeacher.isWaliKelas ||
             (cloudTeacher.homeRoomClassId && local.homeRoomClassId !== cloudTeacher.homeRoomClassId);
 
           if (
+            idDiff ||
             local.name !== cloudTeacher.name ||
             local.email !== cloudTeacher.email ||
             localSubs !== remoteSubs ||
             localClasses !== remoteClasses ||
             waliDiff
           ) {
-            this.state.teachers[idx] = {
+            const mergedTeacher: Teacher = {
               ...local,
               ...cloudTeacher,
               id: (cloudTeacher.id && isValidUuid(cloudTeacher.id)) ? cloudTeacher.id : local.id,
               userId: local.userId,
+              subjectPermissions: normalizedCloudSubPerms,
               isWaliKelas: cloudTeacher.isWaliKelas !== undefined ? cloudTeacher.isWaliKelas : local.isWaliKelas,
               homeRoomClassId: cloudTeacher.homeRoomClassId || local.homeRoomClassId,
             };
+            this.state.teachers[idx] = mergedTeacher;
             changed = true;
+            if (hadStaleCloudSubPerm && this.supabaseSyncEnabled) {
+              const matchedU = (this.state.users || []).find(
+                u => u.id === mergedTeacher.userId || (mergedTeacher.email && u.email.toLowerCase() === mergedTeacher.email.toLowerCase())
+              );
+              sdb.syncTeacher(mergedTeacher, matchedU).catch(() => {});
+            }
           }
         }
       });
@@ -1119,6 +1216,13 @@ export class DatabaseService {
         const idKey = (cloudPkg.id || '').toLowerCase().trim();
         const codeKey = (cloudPkg.code || '').toLowerCase().trim();
         if (deletedPkgs.has(idKey) || (codeKey && deletedPkgs.has(codeKey))) {
+          return;
+        }
+        if (
+          (cloudPkg.id && this.pendingPackageIds.has(cloudPkg.id)) ||
+          this.pendingPackageIds.has(idKey) ||
+          (codeKey && this.pendingPackageIds.has(codeKey))
+        ) {
           return;
         }
 
@@ -2965,7 +3069,12 @@ export class DatabaseService {
       });
       if (matchesOldPerm) return true;
 
-      // Cek apakah nama guru mencerminkan mata pelajaran
+      // Cek apakah nama guru mencerminkan mata pelajaran (mis. "Tim KKA", "Tim IPA", "Tim Matematika")
+      if (sCode && sCode.length >= 2) {
+        const escapedCode = sCode.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        if (new RegExp(`\\b${escapedCode}\\b`, 'i').test(tName)) return true;
+      }
+      if (sName && sName.length >= 3 && tName.includes(sName)) return true;
       if (tName.includes('matematika') && (sName.includes('matematika') || sCode === 'mat')) return true;
       if ((tName.includes('bahasa') || tName.includes('indo')) && (sName.includes('bahasa') || sName.includes('indonesia') || sCode === 'bin')) return true;
 
@@ -2976,9 +3085,8 @@ export class DatabaseService {
       return smartMatched;
     }
 
-    // Jika seluruh subjectPermissions adalah ID lama yang tidak ada di daftar mata pelajaran aktif sekolah,
-    // berikan fallback ke seluruh mata pelajaran aktif agar akun guru tidak terkunci (403)
-    return (this.state.subjects || []).filter(s => s && s.id).map(s => s.id);
+    // Jangan pernah membocorkan seluruh mata pelajaran sekolah jika guru secara eksplisit memiliki daftar penugasan mapel.
+    return [];
   }
 
   public getTeacherAllowedClassIds(currentUser: any): string[] {
@@ -3423,11 +3531,14 @@ export class DatabaseService {
     }
 
     const finalEmail = teacher.email?.trim() || `${teacher.nip.trim()}@guru.sekolah.id`;
+    const newTeacherId = generateUuid();
+    const resolvedUserId = (teacher.userId && isValidUuid(teacher.userId)) ? teacher.userId : generateUuid();
     const newTeacher: Teacher = {
       ...teacher,
+      userId: resolvedUserId,
       email: finalEmail,
       phone: teacher.phone?.trim() || '',
-      id: `t-${Date.now()}`
+      id: newTeacherId
     };
     if (passwordToSave) {
       newTeacher.password = passwordToSave;
@@ -3441,13 +3552,14 @@ export class DatabaseService {
       (teacher.userId && u.id === teacher.userId)
     );
     if (existingUser) {
+      newTeacher.userId = existingUser.id;
       existingUser.role = finalRole;
       existingUser.name = teacher.name;
       existingUser.email = finalEmail;
       if (passwordToSave) existingUser.password = passwordToSave;
     } else {
       this.state.users.push({
-        id: teacher.userId || `u-${Date.now()}`,
+        id: resolvedUserId,
         email: finalEmail.toLowerCase(),
         role: finalRole,
         name: teacher.name,
@@ -3465,12 +3577,19 @@ export class DatabaseService {
 
     this.logAudit(currentUser, 'CREATE_TEACHER', 'TEACHER', `Menambahkan guru baru: ${newTeacher.name} (NIP: ${newTeacher.nip}, Peran: ${finalRole})`);
     this.persistState();
+    this.notifyListeners();
     // Fire-and-forget cloud sync
     if (this.supabaseSyncEnabled) {
       const addedUser = this.state.users.find(u =>
-        u.email.toLowerCase() === finalEmail.toLowerCase() || u.id === (teacher.userId || '')
+        u.email.toLowerCase() === finalEmail.toLowerCase() || u.id === newTeacher.userId
       );
-      sdb.syncTeacher(newTeacher, addedUser).catch(() => {});
+      const nipKey = newTeacher.nip.trim();
+      if (nipKey) this.pendingTeacherNips.add(nipKey);
+      sdb.syncTeacher(newTeacher, addedUser)
+        .catch(() => {})
+        .finally(() => {
+          if (nipKey) this.pendingTeacherNips.delete(nipKey);
+        });
     }
     return newTeacher;
   }
@@ -3529,13 +3648,20 @@ export class DatabaseService {
 
     this.logAudit(currentUser, 'UPDATE_TEACHER', 'TEACHER', `Memperbarui data guru ID: ${id} (${updatedTeacher.name}, Peran: ${finalRole})`);
     this.persistState();
+    this.notifyListeners();
     // Fire-and-forget cloud sync
     if (this.supabaseSyncEnabled) {
       const updatedU = this.state.users.find(u =>
         (targetUserId && u.id === targetUserId) ||
         (targetEmail && u.email.toLowerCase() === targetEmail.toLowerCase())
       );
-      sdb.syncTeacher(updatedTeacher, updatedU).catch(() => {});
+      const nipKey = updatedTeacher.nip.trim();
+      if (nipKey) this.pendingTeacherNips.add(nipKey);
+      sdb.syncTeacher(updatedTeacher, updatedU)
+        .catch(() => {})
+        .finally(() => {
+          if (nipKey) this.pendingTeacherNips.delete(nipKey);
+        });
       if (updatedTeacher.homeRoomClassId) {
         const affectedClass = this.state.classes.find(c => c.id === updatedTeacher.homeRoomClassId);
         if (affectedClass) sdb.syncClass(affectedClass).catch(() => {});
@@ -3657,8 +3783,20 @@ export class DatabaseService {
     this.state.subjects.push(newSubj);
     this.logAudit(currentUser, 'CREATE_SUBJECT', 'SUBJECT', `Menambahkan mata pelajaran: ${newSubj.name} (${newSubj.code})`);
     this.persistState();
-    // Fire-and-forget cloud sync
-    if (this.supabaseSyncEnabled) sdb.syncSubject(newSubj).catch(() => {});
+    this.notifyListeners();
+    // Cloud sync: pertahankan UUID lokal saat insert, atau selaraskan jika mapel berkode sama sudah ada di cloud
+    if (this.supabaseSyncEnabled) {
+      const localId = newSubj.id;
+      sdb.syncSubject(newSubj)
+        .then(canonicalId => {
+          if (canonicalId && canonicalId !== localId) {
+            this.remapSubjectIdReferences(localId, canonicalId);
+            this.persistState();
+            this.notifyListeners();
+          }
+        })
+        .catch(() => {});
+    }
     return newSubj;
   }
   public updateSubject(id: string, updates: Partial<Subject>, currentUser: any) {
@@ -3667,6 +3805,7 @@ export class DatabaseService {
     this.state.subjects = this.state.subjects.map(s => s.id === id ? { ...s, ...updates } : s);
     this.logAudit(currentUser, 'UPDATE_SUBJECT', 'SUBJECT', `Memperbarui mata pelajaran ID: ${id}`);
     this.persistState();
+    this.notifyListeners();
     // Fire-and-forget cloud sync
     if (this.supabaseSyncEnabled) {
       const updatedSub = this.state.subjects.find(s => s.id === id);
@@ -3874,7 +4013,7 @@ export class DatabaseService {
       const codeKey = (toSave.code || '').toLowerCase().trim();
       this.pendingPackageIds.add(toSave.id);
       if (codeKey) this.pendingPackageIds.add(codeKey);
-      sdb.syncExamPackage(toSave)
+      sdb.syncExamPackage(toSave, undefined, { reconcileSubjects: true })
         .catch(() => {})
         .finally(() => {
           this.pendingPackageIds.delete(toSave.id);
@@ -3904,16 +4043,32 @@ export class DatabaseService {
     if (currentUser) {
       this.assertAdmin(currentUser, 'UPDATE_EXAM_PACKAGE_STATUS');
     }
-    const pkg = this.getExamPackageById(id);
-    if (!pkg) return;
-    pkg.status = status;
-    pkg.updatedAt = new Date().toISOString();
+    const idx = (this.state.examPackages || []).findIndex(p => p.id === id);
+    if (idx === -1) return;
+    const updatedPkg: ExamPackage = {
+      ...this.state.examPackages[idx],
+      assessmentType: this.state.examPackages[idx].assessmentType || 'TRYOUT',
+      status,
+      updatedAt: new Date().toISOString(),
+    };
+    this.state.examPackages[idx] = updatedPkg;
     if (currentUser) {
-      this.logAudit(currentUser, 'UPDATE_EXAM_PACKAGE_STATUS', 'TRYOUT', `Mengubah status Paket Ujian ${pkg.title} menjadi '${status}'`);
+      this.logAudit(currentUser, 'UPDATE_EXAM_PACKAGE_STATUS', 'TRYOUT', `Mengubah status Paket Ujian ${updatedPkg.title} menjadi '${status}'`);
     }
+    this.clearCachedLiveMonitoringPayload();
     this.persistState();
     this.notifyListeners();
-    if (this.supabaseSyncEnabled) sdb.syncExamPackage(pkg).catch(() => {});
+    if (this.supabaseSyncEnabled) {
+      const codeKey = (updatedPkg.code || '').toLowerCase().trim();
+      this.pendingPackageIds.add(updatedPkg.id);
+      if (codeKey) this.pendingPackageIds.add(codeKey);
+      sdb.syncExamPackage(updatedPkg)
+        .catch(() => {})
+        .finally(() => {
+          this.pendingPackageIds.delete(updatedPkg.id);
+          if (codeKey) this.pendingPackageIds.delete(codeKey);
+        });
+    }
   }
 
   /**
@@ -3928,25 +4083,40 @@ export class DatabaseService {
     if (currentUser) {
       this.assertAdmin(currentUser, 'UPDATE_EXAM_PACKAGE_VISIBILITY');
     }
-    const pkg = this.getExamPackageById(id);
-    if (!pkg) return;
-    pkg.showInStudentPortal = showInStudentPortal;
-    pkg.studentVisibleGrades = Array.isArray(studentVisibleGrades) ? studentVisibleGrades : undefined;
-    pkg.updatedAt = new Date().toISOString();
+    const idx = (this.state.examPackages || []).findIndex(p => p.id === id);
+    if (idx === -1) return;
+    const updatedPkg: ExamPackage = {
+      ...this.state.examPackages[idx],
+      assessmentType: this.state.examPackages[idx].assessmentType || 'TRYOUT',
+      showInStudentPortal,
+      studentVisibleGrades: Array.isArray(studentVisibleGrades) ? studentVisibleGrades : undefined,
+      updatedAt: new Date().toISOString(),
+    };
+    this.state.examPackages[idx] = updatedPkg;
     if (currentUser) {
       const gradeSummary = !showInStudentPortal
         ? 'Disembunyikan'
-        : (pkg.studentVisibleGrades ? `Kelas ${pkg.studentVisibleGrades.join(', ') || '-'}` : 'Semua Kelas Target');
+        : (updatedPkg.studentVisibleGrades ? `Kelas ${updatedPkg.studentVisibleGrades.join(', ') || '-'}` : 'Semua Kelas Target');
       this.logAudit(
         currentUser,
         'UPDATE_EXAM_PACKAGE_VISIBILITY',
         'TRYOUT',
-        `Mengatur visibilitas Portal Siswa untuk wadah ${pkg.title} (${pkg.code}): ${gradeSummary}`
+        `Mengatur visibilitas Portal Siswa untuk wadah ${updatedPkg.title} (${updatedPkg.code}): ${gradeSummary}`
       );
     }
     this.persistState();
     this.notifyListeners();
-    if (this.supabaseSyncEnabled) sdb.syncExamPackage(pkg).catch(() => {});
+    if (this.supabaseSyncEnabled) {
+      const codeKey = (updatedPkg.code || '').toLowerCase().trim();
+      this.pendingPackageIds.add(updatedPkg.id);
+      if (codeKey) this.pendingPackageIds.add(codeKey);
+      sdb.syncExamPackage(updatedPkg)
+        .catch(() => {})
+        .finally(() => {
+          this.pendingPackageIds.delete(updatedPkg.id);
+          if (codeKey) this.pendingPackageIds.delete(codeKey);
+        });
+    }
   }
 
   /**
@@ -3977,22 +4147,27 @@ export class DatabaseService {
     updates: Partial<ExamPackageSubject>,
     currentUser?: any
   ): ExamPackageSubject | undefined {
-    const pkg = this.getExamPackageById(packageId);
-    if (!pkg) throw new Error(`Paket Ujian dengan ID '${packageId}' tidak ditemukan.`);
+    const idx = (this.state.examPackages || []).findIndex(p => p.id === packageId);
+    if (idx === -1) throw new Error(`Paket Ujian dengan ID '${packageId}' tidak ditemukan.`);
 
-    let subItem = pkg.subjects.find(s => s.subjectId === subjectId);
+    const currentPkg = this.state.examPackages[idx];
     const now = new Date().toISOString();
     const updaterName = currentUser?.name || currentUser?.role || 'Admin/Guru';
+    const nextSubjects = [...(currentPkg.subjects || [])];
+    const subIdx = nextSubjects.findIndex(s => s.subjectId === subjectId);
 
-    if (subItem) {
-      Object.assign(subItem, {
+    let subItem: ExamPackageSubject;
+    if (subIdx >= 0) {
+      subItem = {
+        ...nextSubjects[subIdx],
         ...updates,
         lastUpdatedBy: updaterName,
         updatedAt: now,
-      });
+      };
+      nextSubjects[subIdx] = subItem;
     } else {
       subItem = {
-        id: `pkg-sub-${Date.now()}`,
+        id: generateUuid(),
         packageId,
         subjectId,
         totalQuestions: 40,
@@ -4001,22 +4176,40 @@ export class DatabaseService {
         lastUpdatedBy: updaterName,
         updatedAt: now,
       };
-      pkg.subjects.push(subItem);
+      nextSubjects.push(subItem);
     }
 
-    pkg.updatedAt = now;
+    const updatedPkg: ExamPackage = {
+      ...currentPkg,
+      assessmentType: currentPkg.assessmentType || 'TRYOUT',
+      subjects: nextSubjects,
+      updatedAt: now,
+    };
+    this.state.examPackages[idx] = updatedPkg;
+
     if (currentUser) {
       const subj = this.getSubjectById(subjectId);
       this.logAudit(
         currentUser,
         'UPDATE_EXAM_PACKAGE_SUBJECT',
         'TRYOUT',
-        `Memperbarui tautan/konfigurasi mapel ${subj?.name || subjectId} pada Paket ${pkg.title}`
+        `Memperbarui tautan/konfigurasi mapel ${subj?.name || subjectId} pada Paket ${updatedPkg.title}`
       );
     }
     this.clearCachedLiveMonitoringPayload();
     this.persistState();
-    if (this.supabaseSyncEnabled) sdb.syncExamPackage(pkg).catch(() => {});
+    this.notifyListeners();
+    if (this.supabaseSyncEnabled) {
+      const codeKey = (updatedPkg.code || '').toLowerCase().trim();
+      this.pendingPackageIds.add(updatedPkg.id);
+      if (codeKey) this.pendingPackageIds.add(codeKey);
+      sdb.syncExamPackage(updatedPkg)
+        .catch(() => {})
+        .finally(() => {
+          this.pendingPackageIds.delete(updatedPkg.id);
+          if (codeKey) this.pendingPackageIds.delete(codeKey);
+        });
+    }
     return subItem;
   }
 

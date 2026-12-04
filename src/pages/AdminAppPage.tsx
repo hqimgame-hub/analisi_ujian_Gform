@@ -513,7 +513,8 @@ export const AdminAppPage: React.FC<AdminAppPageProps> = ({ currentUser, onNavig
     setFormRole(matchedRole);
     setFormIsWaliKelas(matchedRole === 'WALI_KELAS' || !!t.isWaliKelas);
     setFormHomeRoomClassId(t.homeRoomClassId || '');
-    setFormSubjectPermissions(t.subjectPermissions || []);
+    const validSubjectIds = new Set(subjects.map(s => s.id));
+    setFormSubjectPermissions((t.subjectPermissions || []).filter(id => validSubjectIds.has(id)));
     setFormClassPermissions(t.classPermissions || []);
     setModalType('TEACHER_EDIT');
   };
@@ -531,6 +532,11 @@ export const AdminAppPage: React.FC<AdminAppPageProps> = ({ currentUser, onNavig
       const passwordToSave = formPassword.trim() || 'password123';
       const cleanEmail = formEmail.trim() || (roleToSave === 'ADMIN' ? `${formNip.trim().toLowerCase()}@admin.sekolah.id` : `${formNip.trim()}@guru.sekolah.id`);
 
+      const validSubjectIdSet = new Set(subjects.map(s => s.id));
+      const cleanSubjectPermissions = roleToSave === 'ADMIN'
+        ? []
+        : formSubjectPermissions.filter(id => validSubjectIdSet.has(id));
+
       if (editingTeacherId) {
         const existingTeacher = teachers.find(t => t.id === editingTeacherId);
         // Update Teacher and User synchronously
@@ -542,7 +548,7 @@ export const AdminAppPage: React.FC<AdminAppPageProps> = ({ currentUser, onNavig
             email: formEmail.trim() || existingTeacher?.email || cleanEmail,
             phone: formPhone.trim() || existingTeacher?.phone || '',
             password: passwordToSave,
-            subjectPermissions: roleToSave === 'ADMIN' ? [] : formSubjectPermissions,
+            subjectPermissions: cleanSubjectPermissions,
             classPermissions: roleToSave === 'ADMIN' ? [] : formClassPermissions,
             isWaliKelas: roleToSave === 'ADMIN' ? false : isWali,
             homeRoomClassId: roleToSave === 'ADMIN' ? undefined : (isWali ? (formHomeRoomClassId || undefined) : undefined)
@@ -563,7 +569,7 @@ export const AdminAppPage: React.FC<AdminAppPageProps> = ({ currentUser, onNavig
             email: cleanEmail,
             phone: formPhone.trim() || '',
             password: passwordToSave,
-            subjectPermissions: roleToSave === 'ADMIN' ? [] : formSubjectPermissions,
+            subjectPermissions: cleanSubjectPermissions,
             classPermissions: roleToSave === 'ADMIN' ? [] : formClassPermissions,
             isWaliKelas: roleToSave === 'ADMIN' ? false : isWali,
             homeRoomClassId: roleToSave === 'ADMIN' ? undefined : (isWali ? (formHomeRoomClassId || undefined) : undefined)
@@ -1609,7 +1615,14 @@ export const AdminAppPage: React.FC<AdminAppPageProps> = ({ currentUser, onNavig
                                     </span>
                                   ) : t.subjectPermissions?.length ? (
                                     <span className="text-blue-600 dark:text-blue-400 font-medium">
-                                      Mapel: {t.subjectPermissions.map(id => subjects.find(s => s.id === id)?.name || id).join(', ')}
+                                      Mapel: {(() => {
+                                        const resolvedNames = t.subjectPermissions
+                                          .map(id => subjects.find(s => s.id === id)?.name)
+                                          .filter((n): n is string => Boolean(n));
+                                        return resolvedNames.length > 0
+                                          ? resolvedNames.join(', ')
+                                          : 'Perlu Sinkronisasi Mapel';
+                                      })()}
                                     </span>
                                   ) : role === 'WALI_KELAS' || t.isWaliKelas ? (
                                     <span className="text-emerald-600 dark:text-emerald-400 font-medium">

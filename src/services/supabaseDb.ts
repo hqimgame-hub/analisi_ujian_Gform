@@ -181,13 +181,17 @@ function fromSupabaseAcademicYear(row: Record<string, unknown>): AcademicYear {
   };
 }
 
-function toSupabaseSubject(s: Subject): Record<string, unknown> {
-  return {
-    code: s.code,
-    name: s.name,
+function toSupabaseSubject(s: Subject, includeId = true): Record<string, unknown> {
+  const payload: Record<string, unknown> = {
+    code: s.code.trim(),
+    name: s.name.trim(),
     category: s.category,
     passing_grade: s.passingGrade || 75,
   };
+  if (includeId && isValidUuid(s.id)) {
+    payload.id = s.id;
+  }
+  return payload;
 }
 
 function fromSupabaseSubject(row: Record<string, unknown>): Subject {
@@ -1504,20 +1508,63 @@ class SupabaseDbService {
     }
   }
 
-  public async syncSubject(subject: Subject): Promise<void> {
-    if (!this.isAvailable() || !supabase) return;
+  public async syncSubject(subject: Subject): Promise<string | null> {
+    if (!this.isAvailable() || !supabase) return null;
     try {
-      const { error } = await supabase
+      const cleanCode = (subject.code || '').trim();
+      let existingId: string | null = null;
+
+      if (isValidUuid(subject.id)) {
+        const { data: byId } = await supabase
+          .from('subjects')
+          .select('id')
+          .eq('id', subject.id)
+          .maybeSingle();
+        if (byId?.id) existingId = String(byId.id);
+      }
+
+      if (!existingId && cleanCode) {
+        const { data: byCode } = await supabase
+          .from('subjects')
+          .select('id')
+          .ilike('code', cleanCode)
+          .maybeSingle();
+        if (byCode?.id) existingId = String(byCode.id);
+      }
+
+      if (existingId) {
+        const { error } = await supabase
+          .from('subjects')
+          .update(toSupabaseSubject(subject, false))
+          .eq('id', existingId);
+        if (error) {
+          this.log('syncSubject update error: ' + error.message, 'warn');
+        }
+        return existingId;
+      }
+
+      const { data: inserted, error } = await supabase
         .from('subjects')
-        .upsert(toSupabaseSubject(subject), { onConflict: 'code' });
-      if (error) this.log('syncSubject error: ' + error.message, 'warn');
+        .insert(toSupabaseSubject(subject, true))
+        .select('id')
+        .single();
+      if (error) {
+        this.log('syncSubject insert error: ' + error.message, 'warn');
+        return null;
+      }
+      return inserted?.id ? String((inserted as any).id) : (isValidUuid(subject.id) ? subject.id : null);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       this.log('syncSubject exception: ' + msg, 'warn');
+      return null;
     }
   }
 
-  public async syncExamPackage(pkg: ExamPackage, supabaseAcademicYearId?: string): Promise<void> {
+  public async syncExamPackage(
+    pkg: ExamPackage,
+    supabaseAcademicYearId?: string,
+    options?: { reconcileSubjects?: boolean }
+  ): Promise<void> {
     if (!this.isAvailable() || !supabase) return;
     try {
       const ayId = supabaseAcademicYearId || (isValidUuid(pkg.academicYearId) ? pkg.academicYearId : this.cachedAcademicYearId || '0ffe2ac4-48bd-400b-ae8c-05ecff36e4a1');
@@ -1614,7 +1661,25 @@ class SupabaseDbService {
       }
 
       // Sync slot mapel exam_package_subjects jika pkgId tersedia
-      if (pkgId && Array.isArray(pkg.subjects) && pkg.subjects.length > 0) {
+      if (pkgId && Array.isArray(pkg.subjects)) {
+        if (options?.reconcileSubjects) {
+          const { data: existingRows } = await supabase
+            .from('exam_package_subjects')
+            .select('id, subject_id')
+            .eq('package_id', pkgId);
+          const keepSubIds = new Set(pkg.subjects.map(s => s.subjectId));
+          const staleRowIds = (existingRows || [])
+            .filter((r: any) => r.subject_id && !keepSubIds.has(String(r.subject_id)))
+            .map((r: any) => String(r.id));
+          if (staleRowIds.length > 0) {
+            const { error: delErr } = await supabase
+              .from('exam_package_subjects')
+              .delete()
+              .in('id', staleRowIds);
+            if (delErr) this.log('syncExamPackage delete stale subjects error: ' + delErr.message, 'warn');
+          }
+        }
+
         for (const sub of pkg.subjects) {
           const subPayload = {
             package_id: pkgId,
@@ -1628,13 +1693,21 @@ class SupabaseDbService {
             passing_grade: sub.passingGrade || 75,
             sync_status: sub.syncStatus || 'SYNCED',
             last_updated_by: sub.lastUpdatedBy || null,
+            updated_at: sub.updatedAt || new Date().toISOString(),
             ...(Array.isArray(sub.enrolledStudentIds) ? { enrolled_student_ids: sub.enrolledStudentIds } : {}),
           };
-          const { error: upsertErr } = await supabase.from('exam_package_subjects').upsert(subPayload, { onConflict: 'package_id,subject_id' });
+          const { error: upsertErr } = await supabase
+            .from('exam_package_subjects')
+            .upsert(subPayload, { onConflict: 'package_id,subject_id' });
           if (upsertErr && upsertErr.message && upsertErr.message.includes('enrolled_student_ids')) {
             // Jika kolom enrolled_student_ids belum ada di remote Supabase, fallback tanpa kolom tersebut
             const { enrolled_student_ids, ...fallbackPayload } = subPayload as any;
-            await supabase.from('exam_package_subjects').upsert(fallbackPayload, { onConflict: 'package_id,subject_id' });
+            const { error: fbErr } = await supabase
+              .from('exam_package_subjects')
+              .upsert(fallbackPayload, { onConflict: 'package_id,subject_id' });
+            if (fbErr) this.log('syncExamPackage subject fallback error: ' + fbErr.message, 'warn');
+          } else if (upsertErr) {
+            this.log('syncExamPackage subject upsert error: ' + upsertErr.message, 'warn');
           }
         }
       }
@@ -2597,14 +2670,17 @@ class SupabaseDbService {
       await attempt(`AcademicYear ${ay.yearLabel}`, () => this.syncAcademicYear(ay));
     }
 
-    // 2. Subjects (batch upsert)
-    if (state.subjects.length > 0) {
-      await attempt(`Subjects (${state.subjects.length})`, async () => {
-        const subjPayloads = state.subjects.map(toSupabaseSubject);
-        const { error } = await supabase!.from('subjects').upsert(subjPayloads, { onConflict: 'code' });
-        if (error) throw new Error(error.message);
+    // 2. Subjects (preserve UUID on insert & capture canonical IDs)
+    const subjectIdMap = new Map<string, string>();
+    for (const s of state.subjects) {
+      await attempt(`Subject ${s.code}`, async () => {
+        const canonicalId = await this.syncSubject(s);
+        if (canonicalId && canonicalId !== s.id) {
+          subjectIdMap.set(s.id, canonicalId);
+        }
       });
     }
+    const remapSubId = (id: string) => subjectIdMap.get(id) || id;
 
     // 3. Classes — sync and build class map
     const localClassMap = new Map<string, string>();
@@ -2621,7 +2697,10 @@ class SupabaseDbService {
     // 4. Users + Teachers (paired)
     for (const t of state.teachers) {
       const user = state.users.find(u => u.id === t.userId || u.email.toLowerCase() === (t.email || '').toLowerCase());
-      await attempt(`Teacher ${t.nip}`, async () => { await this.syncTeacher(t, user); });
+      const normalizedTeacher: Teacher = subjectIdMap.size > 0 && Array.isArray(t.subjectPermissions)
+        ? { ...t, subjectPermissions: t.subjectPermissions.map(remapSubId) }
+        : t;
+      await attempt(`Teacher ${t.nip}`, async () => { await this.syncTeacher(normalizedTeacher, user); });
     }
 
     // 4b. Re-link homeroom between classes and teachers in Supabase
@@ -2670,7 +2749,15 @@ class SupabaseDbService {
     // 6. Exam Packages (jika ada)
     if (state.examPackages && state.examPackages.length > 0) {
       for (const pkg of state.examPackages) {
-        await attempt(`ExamPackage ${pkg.code}`, () => this.syncExamPackage(pkg));
+        const normalizedPkg: ExamPackage = subjectIdMap.size > 0 && Array.isArray(pkg.subjects)
+          ? {
+              ...pkg,
+              subjects: pkg.subjects.map(ps => ({ ...ps, subjectId: remapSubId(ps.subjectId) })),
+            }
+          : pkg;
+        await attempt(`ExamPackage ${pkg.code}`, () =>
+          this.syncExamPackage(normalizedPkg, undefined, { reconcileSubjects: true })
+        );
       }
     }
 
