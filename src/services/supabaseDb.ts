@@ -727,13 +727,15 @@ function fromSupabaseExplanation(row: Record<string, unknown>): Explanation {
 // CORE SYNC SERVICE
 // ============================================================
 
-export type CloudSyncScope = 'PUBLIC_AUTH' | 'MONITORING' | 'STUDENT' | 'STAFF';
+export type CloudSyncScope = 'PUBLIC_AUTH' | 'MONITORING' | 'STUDENT' | 'WALI_KELAS' | 'ADMIN' | 'STAFF';
 
 export interface FetchCoreStateOptions {
   scope?: CloudSyncScope;
   studentId?: string;
   /** Jika diisi, hanya tarik tabel tertentu (misal dari event Realtime) */
   tables?: string[];
+  /** Jika diisi (misal dari event Realtime), batasi fetch scores/responses/answers ke tryout_id ini saja */
+  tryoutIds?: string[];
   /** Lewati fetch school_profile jika baru saja diambil secara independen */
   skipSchoolProfile?: boolean;
 }
@@ -756,6 +758,10 @@ export interface SupabaseCoreState {
   scores?: Score[];
   explanations?: Explanation[];
   isScopedAnswers?: boolean;
+  isScopedScores?: boolean;
+  isScopedResponses?: boolean;
+  isScopedStudents?: boolean;
+  scopedTryoutIds?: string[];
   isPublishedOnlyExplanations?: boolean;
 }
 
@@ -780,7 +786,21 @@ export function getTablesForScope(scope: CloudSyncScope, studentId?: string): Se
       'tryouts', 'scores', 'questions', 'answers', 'explanations'
     ]);
   }
-  // STAFF
+  if (scope === 'WALI_KELAS') {
+    return new Set([
+      'school_profile', 'academic_years', 'classes', 'subjects',
+      'users', 'teachers', 'students', 'exam_packages', 'exam_package_subjects',
+      'tryouts', 'scores'
+    ]);
+  }
+  if (scope === 'ADMIN') {
+    return new Set([
+      'school_profile', 'academic_years', 'classes', 'subjects',
+      'users', 'teachers', 'students', 'exam_packages', 'exam_package_subjects',
+      'tryouts', 'scores', 'materials', 'competencies', 'questions', 'explanations'
+    ]);
+  }
+  // STAFF (/guru)
   return new Set([
     'academic_years', 'classes', 'subjects', 'users', 'teachers',
     'students', 'exam_packages', 'exam_package_subjects', 'tryouts',
@@ -948,19 +968,27 @@ class SupabaseDbService {
     table: string,
     pageSize = 1000,
     maxPages = 100,
-    filter?: { column: string; value: string }
+    filter?: { column: string; value?: string; values?: string[] },
+    selectColumns = '*'
   ): Promise<{ data: T[]; error: { message: string } | null }> {
     if (!supabase) return { data: [], error: null };
+    if (filter?.values && filter.values.length === 0) {
+      return { data: [], error: null };
+    }
     const allRows: T[] = [];
     let from = 0;
 
     for (let page = 0; page < maxPages; page++) {
       let query = supabase
         .from(table)
-        .select('*');
+        .select(selectColumns);
 
       if (filter) {
-        query = query.eq(filter.column, filter.value);
+        if (filter.values && filter.values.length > 0) {
+          query = query.in(filter.column, filter.values);
+        } else if (filter.value !== undefined) {
+          query = query.eq(filter.column, filter.value);
+        }
       }
 
       const { data, error } = await query
@@ -1057,38 +1085,58 @@ class SupabaseDbService {
     const shouldFetch = (table: string) => targetTables.has(table);
     const noopList = Promise.resolve({ data: null as any[] | null, error: null as any });
     const noopSingle = Promise.resolve({ data: null as any, error: null as any });
+    const explicitTryoutIds = Array.isArray(options.tryoutIds)
+      ? Array.from(new Set(options.tryoutIds.filter(isValidUuid)))
+      : [];
+
+    const SLIM_TRYOUT_COLS =
+      'id,code,title,assessment_type,academic_year_id,start_date,end_date,scoring_config,status,description,google_form_url,google_sheet_url,package_id,target_class_ids,subject_id,is_external,source,external_subjects,external_subject_ids,external_score_scale';
+    const tryoutSelectCols = scope === 'STAFF' ? '*' : SLIM_TRYOUT_COLS;
+    const studentSelectCols = scope === 'MONITORING'
+      ? 'id,nisn,nis,name,gender,class_id,is_answer_key_account'
+      : '*';
 
     try {
+      // Tahap 1: Tarik metadata ringan (classes, packages, tryouts, school_profile, dll.)
+      // agar tabel berat (students, scores, responses, answers) dapat difilter secara ketat sesuai scope
+      const needStudentLookup =
+        scope === 'STUDENT' && Boolean(studentId) && (shouldFetch('students') || shouldFetch('scores'));
+      const needMonitoringScopeDeps =
+        scope === 'MONITORING' && explicitTryoutIds.length === 0 && (shouldFetch('scores') || shouldFetch('responses'));
+      const needStudentScopeDeps =
+        scope === 'STUDENT' && Boolean(studentId) && explicitTryoutIds.length === 0 && shouldFetch('scores');
+
       const [
-        ayRes, classRes, subjectRes, userRes, teacherRes, studentRes,
-        pkgRes, pkgSubRes, toRes, spRes, respRes, scRes,
-        matRes, compRes, qRes, ansRes, expRes
+        ayRes, classRes, subjectRes, userRes, teacherRes,
+        pkgRes, pkgSubRes, toRes, spRes,
+        matRes, compRes, qRes, expRes, selfStudentRes
       ] = await Promise.all([
         shouldFetch('academic_years') ? supabase.from('academic_years').select('*') : noopList,
-        shouldFetch('classes') ? supabase.from('classes').select('*') : noopList,
+        (shouldFetch('classes') || needStudentScopeDeps) ? supabase.from('classes').select('*') : noopList,
         shouldFetch('subjects') ? supabase.from('subjects').select('*') : noopList,
         shouldFetch('users') ? supabase.from('users').select('*') : noopList,
         shouldFetch('teachers') ? supabase.from('teachers').select('*') : noopList,
-        shouldFetch('students') ? this.fetchAllRows('students') : noopList,
-        shouldFetch('exam_packages') ? supabase.from('exam_packages').select('*') : noopList,
+        (shouldFetch('exam_packages') || needMonitoringScopeDeps || needStudentScopeDeps)
+          ? supabase.from('exam_packages').select('*')
+          : noopList,
         shouldFetch('exam_package_subjects') ? supabase.from('exam_package_subjects').select('*') : noopList,
-        shouldFetch('tryouts') ? supabase.from('tryouts').select('*') : noopList,
-        shouldFetch('school_profile') ? supabase.from('school_profile').select('*').limit(1).maybeSingle() : noopSingle,
-        shouldFetch('responses') ? this.fetchAllRows('responses') : noopList,
-        shouldFetch('scores') ? this.fetchAllRows('scores') : noopList,
+        (shouldFetch('tryouts') || needMonitoringScopeDeps || needStudentScopeDeps)
+          ? supabase.from('tryouts').select(tryoutSelectCols)
+          : noopList,
+        (shouldFetch('school_profile') || needMonitoringScopeDeps)
+          ? supabase.from('school_profile').select('*').limit(1).maybeSingle()
+          : noopSingle,
         shouldFetch('materials') ? supabase.from('materials').select('*') : noopList,
         shouldFetch('competencies') ? supabase.from('competencies').select('*') : noopList,
         shouldFetch('questions') ? this.fetchAllRows('questions') : noopList,
-        shouldFetch('answers')
-          ? (scope === 'STUDENT' && studentId
-              ? this.fetchAllRows('answers', 1000, 100, { column: 'student_id', value: studentId })
-              : this.fetchAllRows('answers'))
-          : noopList,
         shouldFetch('explanations')
           ? (scope === 'STUDENT'
               ? supabase.from('explanations').select('*').eq('status', 'PUBLISHED')
               : supabase.from('explanations').select('*'))
           : noopList,
+        needStudentLookup && studentId
+          ? supabase.from('students').select('id,class_id').eq('id', studentId).maybeSingle()
+          : noopSingle,
       ]);
 
       if (ayRes.error) throw new Error('academic_years: ' + ayRes.error.message);
@@ -1096,6 +1144,166 @@ class SupabaseDbService {
       if (subjectRes.error) throw new Error('subjects: ' + subjectRes.error.message);
       if (userRes.error) throw new Error('users: ' + userRes.error.message);
       if (teacherRes.error) throw new Error('teachers: ' + teacherRes.error.message);
+
+      // Tentukan filter ketat untuk tabel berat (students, scores, responses, answers)
+      const studentClassId = selfStudentRes?.data?.class_id ? String(selfStudentRes.data.class_id) : undefined;
+      let scopedTryoutIds: string[] | undefined = explicitTryoutIds.length > 0 ? explicitTryoutIds : undefined;
+
+      if (!scopedTryoutIds && scope === 'MONITORING' && (shouldFetch('scores') || shouldFetch('responses'))) {
+        const spObj = spRes?.data ? fromSupabaseSchoolProfile(spRes.data as Record<string, unknown>) : null;
+        const monCfg = spObj?.liveMonitoringConfig;
+        const allPkgRows = (pkgRes?.data || []) as Record<string, unknown>[];
+        const allToRows = (toRes?.data || []) as Record<string, unknown>[];
+        const parsedPkgs = allPkgRows.map(r => fromSupabaseExamPackage(r, []));
+        const parsedTos = allToRows.map(r => fromSupabaseTryout(r));
+
+        if (!monCfg || monCfg.targetType === 'EXAM_PACKAGE') {
+          let targetPkgs: ExamPackage[] = [];
+          if (monCfg?.targetPackageIds && monCfg.targetPackageIds.length > 0) {
+            const targetSet = new Set(monCfg.targetPackageIds.map(id => id.toLowerCase().trim()));
+            targetPkgs = parsedPkgs.filter(p => targetSet.has(p.id.toLowerCase()) || targetSet.has(p.code.toLowerCase().trim()));
+          } else if (monCfg?.targetId === 'ALL_SAT') {
+            targetPkgs = parsedPkgs.filter(p => p.assessmentType === 'SAT');
+          } else if (monCfg?.targetId === 'ALL_SAS') {
+            targetPkgs = parsedPkgs.filter(p => p.assessmentType === 'SAS');
+          } else if (monCfg?.targetId) {
+            const ids = monCfg.targetId.split(',').map(s => s.toLowerCase().trim());
+            targetPkgs = parsedPkgs.filter(p => ids.includes(p.id.toLowerCase()) || ids.includes(p.code.toLowerCase().trim()));
+          } else {
+            const satPkgs = parsedPkgs.filter(p => p.assessmentType === 'SAT');
+            targetPkgs = satPkgs.length > 0 ? satPkgs : parsedPkgs.slice(0, 1);
+          }
+
+          if (targetPkgs.length > 0) {
+            const pkgIds = new Set(targetPkgs.map(p => p.id.toLowerCase()));
+            const pkgCodes = targetPkgs.map(p => p.code.toLowerCase().trim()).filter(Boolean);
+            const matchedIds = parsedTos
+              .filter(t =>
+                (t.packageId && pkgIds.has(t.packageId.toLowerCase())) ||
+                pkgCodes.some(c => t.code.toLowerCase().startsWith(c))
+              )
+              .map(t => t.id)
+              .filter(isValidUuid);
+            if (matchedIds.length > 0) scopedTryoutIds = matchedIds;
+          }
+        } else if (monCfg.targetType === 'TRYOUT_STAGE') {
+          const toIds = parsedTos
+            .filter(t => !t.assessmentType || t.assessmentType === 'TRYOUT')
+            .map(t => t.id)
+            .filter(isValidUuid);
+          if (toIds.length > 0) scopedTryoutIds = toIds;
+        }
+      } else if (!scopedTryoutIds && scope === 'STUDENT' && studentId && shouldFetch('scores')) {
+        const allPkgRows = (pkgRes?.data || []) as Record<string, unknown>[];
+        const allToRows = (toRes?.data || []) as Record<string, unknown>[];
+        const allClsRows = (classRes?.data || []) as Record<string, unknown>[];
+        const parsedPkgs = allPkgRows.map(r => fromSupabaseExamPackage(r, []));
+        const parsedTos = allToRows.map(r => fromSupabaseTryout(r));
+        const studentGrade = studentClassId
+          ? String(allClsRows.find(c => String(c.id) === studentClassId)?.grade_level || '')
+          : '';
+
+        const visiblePkgs = parsedPkgs.filter(pkg => {
+          if (pkg.status === 'DRAFT' || pkg.showInStudentPortal === false) return false;
+          let matchesTarget = false;
+          if (studentClassId && pkg.targetClassIds && pkg.targetClassIds.length > 0) {
+            matchesTarget = pkg.targetClassIds.includes(studentClassId);
+          } else if (studentGrade && pkg.targetGrades && pkg.targetGrades.length > 0) {
+            matchesTarget = pkg.targetGrades.includes(studentGrade);
+          }
+          if (!matchesTarget) return false;
+          if (Array.isArray(pkg.studentVisibleGrades)) {
+            if (pkg.studentVisibleGrades.length === 0) return false;
+            if (studentGrade && !pkg.studentVisibleGrades.includes(studentGrade)) return false;
+          }
+          return true;
+        });
+
+        const visiblePkgIds = new Set(visiblePkgs.map(p => p.id.toLowerCase()));
+        const visiblePkgCodes = visiblePkgs.map(p => p.code.toLowerCase().trim()).filter(Boolean);
+        scopedTryoutIds = parsedTos
+          .filter(t => {
+            const inPkg =
+              (t.packageId && visiblePkgIds.has(t.packageId.toLowerCase())) ||
+              visiblePkgCodes.some(c => t.code.toLowerCase().startsWith(c));
+            if (!inPkg) return false;
+            if (studentClassId && t.targetClassIds && t.targetClassIds.length > 0) {
+              return t.targetClassIds.includes(studentClassId);
+            }
+            return true;
+          })
+          .map(t => t.id)
+          .filter(isValidUuid);
+      }
+
+      // Tahap 2: Tarik tabel berat secara selektif & berkolom minimal sesuai kebutuhan rute
+      const monitoringScoreCols = 'id,student_id,tryout_id,subject_scores,google_form_score,calculated_score,created_at';
+      const monitoringRespCols = 'id,tryout_id,student_id,raw_score_gform,submitted_at';
+      const studentRankScoreCols = 'id,student_id,tryout_id,calculated_score,total_correct,subject_scores';
+
+      const [studentRes, respRes, scRes, ownScRes, ansRes] = await Promise.all([
+        shouldFetch('students')
+          ? (scope === 'STUDENT' && studentClassId
+              ? this.fetchAllRows('students', 1000, 100, { column: 'class_id', value: studentClassId }, studentSelectCols)
+              : this.fetchAllRows('students', 1000, 100, undefined, studentSelectCols))
+          : noopList,
+        shouldFetch('responses')
+          ? (scope === 'MONITORING'
+              ? this.fetchAllRows(
+                  'responses',
+                  1000,
+                  100,
+                  scopedTryoutIds ? { column: 'tryout_id', values: scopedTryoutIds } : undefined,
+                  monitoringRespCols
+                )
+              : this.fetchAllRows(
+                  'responses',
+                  1000,
+                  100,
+                  explicitTryoutIds.length > 0 ? { column: 'tryout_id', values: explicitTryoutIds } : undefined
+                ))
+          : noopList,
+        shouldFetch('scores')
+          ? (scope === 'MONITORING'
+              ? this.fetchAllRows(
+                  'scores',
+                  1000,
+                  100,
+                  scopedTryoutIds ? { column: 'tryout_id', values: scopedTryoutIds } : undefined,
+                  monitoringScoreCols
+                )
+              : scope === 'STUDENT' && studentId
+                ? (scopedTryoutIds && scopedTryoutIds.length > 0
+                    ? this.fetchAllRows(
+                        'scores',
+                        1000,
+                        100,
+                        { column: 'tryout_id', values: scopedTryoutIds },
+                        studentRankScoreCols
+                      )
+                    : noopList)
+                : this.fetchAllRows(
+                    'scores',
+                    1000,
+                    100,
+                    explicitTryoutIds.length > 0 ? { column: 'tryout_id', values: explicitTryoutIds } : undefined
+                  ))
+          : noopList,
+        shouldFetch('scores') && scope === 'STUDENT' && studentId
+          ? this.fetchAllRows('scores', 1000, 20, { column: 'student_id', value: studentId })
+          : noopList,
+        shouldFetch('answers')
+          ? (scope === 'STUDENT' && studentId
+              ? this.fetchAllRows('answers', 1000, 100, { column: 'student_id', value: studentId })
+              : this.fetchAllRows(
+                  'answers',
+                  1000,
+                  100,
+                  explicitTryoutIds.length > 0 ? { column: 'tryout_id', values: explicitTryoutIds } : undefined
+                ))
+          : noopList,
+      ]);
+
       if (studentRes.error) throw new Error('students: ' + studentRes.error.message);
       if (respRes.error) throw new Error('responses: ' + respRes.error.message);
       if (scRes.error) throw new Error('scores: ' + scRes.error.message);
@@ -1190,6 +1398,9 @@ class SupabaseDbService {
         result.students = (studentRes.data || []).map(
           (row: Record<string, unknown>) => fromSupabaseStudent(row, supabaseClassIdToLocalId)
         );
+        if (scope === 'STUDENT' && studentClassId) {
+          result.isScopedStudents = true;
+        }
       }
 
       if (shouldFetch('exam_packages')) {
@@ -1229,10 +1440,28 @@ class SupabaseDbService {
 
       if (shouldFetch('responses')) {
         result.responses = (respRes?.data || []).map((row: any) => fromSupabaseResponse(row));
+        if (scope === 'MONITORING' || explicitTryoutIds.length > 0) {
+          result.isScopedResponses = true;
+        }
       }
 
       if (shouldFetch('scores')) {
-        result.scores = (scRes?.data || []).map((row: any) => fromSupabaseScore(row));
+        const mergedScoreMap = new Map<string, Score>();
+        (scRes?.data || []).forEach((row: any) => {
+          const s = fromSupabaseScore(row);
+          mergedScoreMap.set(`${s.tryoutId}:${s.studentId}`, s);
+        });
+        (ownScRes?.data || []).forEach((row: any) => {
+          const s = fromSupabaseScore(row);
+          mergedScoreMap.set(`${s.tryoutId}:${s.studentId}`, s);
+        });
+        result.scores = Array.from(mergedScoreMap.values());
+        if (scope === 'MONITORING' || scope === 'STUDENT' || explicitTryoutIds.length > 0) {
+          result.isScopedScores = true;
+          if (explicitTryoutIds.length > 0) {
+            result.scopedTryoutIds = explicitTryoutIds;
+          }
+        }
       }
 
       if (shouldFetch('materials')) {
@@ -1249,7 +1478,7 @@ class SupabaseDbService {
 
       if (shouldFetch('answers')) {
         result.answers = (ansRes?.data || []).map(fromSupabaseAnswer);
-        if (scope === 'STUDENT' && studentId) {
+        if ((scope === 'STUDENT' && studentId) || explicitTryoutIds.length > 0) {
           result.isScopedAnswers = true;
         }
       }
@@ -2587,7 +2816,10 @@ class SupabaseDbService {
    * Callback `onchange` dipanggil saat ada INSERT/UPDATE/DELETE dari perangkat lain.
    * @returns channel object (gunakan di unsubscribe() saat cleanup)
    */
-  public subscribeToChanges(onchange: (table: string) => void): unknown {
+  public subscribeToChanges(
+    onchange: (table: string, tryoutId?: string) => void,
+    onStatusChange?: (status: string) => void
+  ): unknown {
     if (!this.isAvailable() || !supabase) return null;
 
     const TABLES = [
@@ -2601,11 +2833,15 @@ class SupabaseDbService {
       channel.on(
         'postgres_changes',
         { event: '*', schema: 'public', table },
-        (_payload: unknown) => { onchange(table); }
+        (payload: any) => {
+          const changedTryoutId = payload?.new?.tryout_id || payload?.old?.tryout_id || undefined;
+          onchange(table, changedTryoutId ? String(changedTryoutId) : undefined);
+        }
       );
     });
 
     channel.subscribe((status: string) => {
+      onStatusChange?.(status);
       if (status === 'SUBSCRIBED') {
         console.info('[SupabaseDB] Realtime aktif — perubahan dari perangkat lain disinkronkan otomatis.');
       } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {

@@ -205,7 +205,9 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
     syncInFlightRef.current = true;
     const activeSubId = targetSubjectId ?? selectedSubjectIdRef.current;
 
-    const shouldPullCloud = forceCloudPull || (Date.now() - lastCloudPullAtRef.current >= 300_000);
+    const shouldPullCloud =
+      forceCloudPull ||
+      (!dbService.isRealtimeActive() && Date.now() - lastCloudPullAtRef.current >= 600_000);
     if (shouldPullCloud) {
       try {
         await dbService.pullFromCloud({ scope: 'MONITORING', force: forceCloudPull });
@@ -254,6 +256,7 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
     };
 
     const unsubscribe = dbService.subscribe(handleLocalUpdate);
+    const stopRealtimeSync = dbService.startRealtimeSync();
 
     // Sinkronisasi awal penuh saat halaman dibuka (tarik cloud monitoring + semua sheet aktif)
     performRealTimeSync(selectedSubjectId, true, true);
@@ -266,6 +269,7 @@ export const PublicExamMonitoringPage: React.FC<PublicExamMonitoringPageProps> =
 
     return () => {
       unsubscribe();
+      stopRealtimeSync();
       clearInterval(intervalId);
     };
   }, [performRealTimeSync]);

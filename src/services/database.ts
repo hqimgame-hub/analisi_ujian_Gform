@@ -40,6 +40,7 @@ export interface PullCloudOptions {
   scope?: CloudSyncScope;
   studentId?: string;
   tables?: string[];
+  tryoutIds?: string[];
 }
 
 const STORAGE_KEY = 'school_tryout_analytics_db_v1';
@@ -97,6 +98,9 @@ export class DatabaseService {
   private loadedScope: CloudSyncScope | null = null;
   private loadedStudentId: string | undefined = undefined;
   private pendingRealtimeTables = new Set<string>();
+  private pendingRealtimeTryoutIds = new Set<string>();
+  private pendingRealtimeRequiresFullTryouts = false;
+  private isRealtimeSubscribed = false;
   private realtimeDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingTryoutIds = new Set<string>();
   private pendingPackageIds = new Set<string>();
@@ -422,24 +426,40 @@ export class DatabaseService {
       }
       return { scope: 'PUBLIC_AUTH' };
     }
-    if (clean === '/admin' || clean === '/guru' || clean === '/wali-kelas') {
+    if (clean === '/admin') {
+      return { scope: 'ADMIN' };
+    }
+    if (clean === '/wali-kelas') {
+      return { scope: 'WALI_KELAS' };
+    }
+    if (clean === '/guru') {
       return { scope: 'STAFF' };
     }
     return { scope: 'PUBLIC_AUTH' };
   }
 
+  private static readonly SCOPE_RANK: Record<CloudSyncScope, number> = {
+    PUBLIC_AUTH: 0,
+    STUDENT: 1,
+    MONITORING: 2,
+    WALI_KELAS: 3,
+    ADMIN: 4,
+    STAFF: 5,
+  };
+
   private needsScopeUpgrade(targetScope: CloudSyncScope, targetStudentId?: string): boolean {
     if (!this.loadedScope) return true;
     if (this.loadedScope === 'STAFF') return false;
-    if (targetScope === 'STAFF') return true;
-    if (targetScope === 'MONITORING') {
-      return this.loadedScope === 'PUBLIC_AUTH' || this.loadedScope === 'STUDENT';
-    }
     if (targetScope === 'STUDENT') {
       if (!targetStudentId) return false;
+      if (this.loadedScope === 'ADMIN') return false;
       return this.loadedScope !== 'STUDENT' || this.loadedStudentId !== targetStudentId;
     }
-    return false;
+    return DatabaseService.SCOPE_RANK[targetScope] > DatabaseService.SCOPE_RANK[this.loadedScope];
+  }
+
+  public isRealtimeActive(): boolean {
+    return this.isRealtimeSubscribed;
   }
 
   /**
@@ -1200,8 +1220,8 @@ export class DatabaseService {
         }
       });
 
-      // Reconcile deleted students jika cloud sudah memiliki data
-      if (this.supabaseInitDone && cloud.students.length > 0) {
+      // Reconcile deleted students jika cloud sudah memiliki daftar siswa lengkap (bukan scoped 1 kelas)
+      if (this.supabaseInitDone && !cloud.isScopedStudents && cloud.students.length > 0) {
         const cloudNisns = new Set(cloud.students.map(s => s.nisn));
         const beforeCount = this.state.students.length;
         this.state.students = this.state.students.filter(s => cloudNisns.has(s.nisn));
@@ -1624,18 +1644,25 @@ export class DatabaseService {
         }
       });
 
-      // Rekonsiliasi skor yang sudah dihapus/direset di cloud (misal saat ganti link spreadsheet)
-      if (reconcileScoresAndResponses && this.supabaseInitDone && !this.isPushingCloud && Array.isArray(cloud.tryouts)) {
-        const cloudTryoutIds = new Set(cloud.tryouts.map(t => t.id));
-        const cloudScoreKeys = new Set(cloud.scores.map(cs => `${cs.tryoutId}:${cs.studentId}`));
-        const beforeScoreCount = this.state.scores.length;
-        this.state.scores = this.state.scores.filter(s => {
-          if (!cloudTryoutIds.has(s.tryoutId)) return true;
-          if (this.pendingScoreTryoutIds.has(s.tryoutId)) return true;
-          return cloudScoreKeys.has(`${s.tryoutId}:${s.studentId}`);
-        });
-        if (this.state.scores.length !== beforeScoreCount) {
-          changed = true;
+      // Rekonsiliasi skor yang sudah dihapus/direset di cloud (hanya jika tidak scoped atau dalam cakupan scopedTryoutIds)
+      if (reconcileScoresAndResponses && this.supabaseInitDone && !this.isPushingCloud) {
+        const scopedSet = Array.isArray(cloud.scopedTryoutIds) && cloud.scopedTryoutIds.length > 0
+          ? new Set(cloud.scopedTryoutIds)
+          : null;
+        if (!cloud.isScopedScores || scopedSet) {
+          const targetTryoutIds = scopedSet || (Array.isArray(cloud.tryouts) ? new Set(cloud.tryouts.map(t => t.id)) : null);
+          if (targetTryoutIds) {
+            const cloudScoreKeys = new Set(cloud.scores.map(cs => `${cs.tryoutId}:${cs.studentId}`));
+            const beforeScoreCount = this.state.scores.length;
+            this.state.scores = this.state.scores.filter(s => {
+              if (!targetTryoutIds.has(s.tryoutId)) return true;
+              if (this.pendingScoreTryoutIds.has(s.tryoutId)) return true;
+              return cloudScoreKeys.has(`${s.tryoutId}:${s.studentId}`);
+            });
+            if (this.state.scores.length !== beforeScoreCount) {
+              changed = true;
+            }
+          }
         }
       }
     }
@@ -1660,30 +1687,37 @@ export class DatabaseService {
       });
 
       // Rekonsiliasi respon & jawaban yang sudah dihapus/direset di cloud
-      if (reconcileScoresAndResponses && this.supabaseInitDone && !this.isPushingCloud && Array.isArray(cloud.tryouts)) {
-        const cloudTryoutIds = new Set(cloud.tryouts.map(t => t.id));
-        const cloudRespKeys = new Set(cloud.responses.map(cr => `${cr.tryoutId}:${cr.studentId}`));
-        const cloudScoreKeys = new Set((cloud.scores || []).map(cs => `${cs.tryoutId}:${cs.studentId}`));
-        const beforeRespCount = this.state.responses.length;
-        this.state.responses = this.state.responses.filter(r => {
-          if (!cloudTryoutIds.has(r.tryoutId)) return true;
-          if (this.pendingScoreTryoutIds.has(r.tryoutId)) return true;
-          return cloudRespKeys.has(`${r.tryoutId}:${r.studentId}`);
-        });
-        if (this.state.responses.length !== beforeRespCount) {
-          changed = true;
-        }
+      if (reconcileScoresAndResponses && this.supabaseInitDone && !this.isPushingCloud) {
+        const scopedSet = Array.isArray(cloud.scopedTryoutIds) && cloud.scopedTryoutIds.length > 0
+          ? new Set(cloud.scopedTryoutIds)
+          : null;
+        if (!cloud.isScopedResponses || scopedSet) {
+          const targetTryoutIds = scopedSet || (Array.isArray(cloud.tryouts) ? new Set(cloud.tryouts.map(t => t.id)) : null);
+          if (targetTryoutIds) {
+            const cloudRespKeys = new Set(cloud.responses.map(cr => `${cr.tryoutId}:${cr.studentId}`));
+            const cloudScoreKeys = new Set((cloud.scores || []).map(cs => `${cs.tryoutId}:${cs.studentId}`));
+            const beforeRespCount = this.state.responses.length;
+            this.state.responses = this.state.responses.filter(r => {
+              if (!targetTryoutIds.has(r.tryoutId)) return true;
+              if (this.pendingScoreTryoutIds.has(r.tryoutId)) return true;
+              return cloudRespKeys.has(`${r.tryoutId}:${r.studentId}`);
+            });
+            if (this.state.responses.length !== beforeRespCount) {
+              changed = true;
+            }
 
-        if (Array.isArray(this.state.answers)) {
-          const beforeAnsCount = this.state.answers.length;
-          this.state.answers = this.state.answers.filter(a => {
-            if (!cloudTryoutIds.has(a.tryoutId)) return true;
-            if (this.pendingScoreTryoutIds.has(a.tryoutId)) return true;
-            const k = `${a.tryoutId}:${a.studentId}`;
-            return cloudRespKeys.has(k) || cloudScoreKeys.has(k);
-          });
-          if (this.state.answers.length !== beforeAnsCount) {
-            changed = true;
+            if (Array.isArray(this.state.answers) && !cloud.isScopedAnswers) {
+              const beforeAnsCount = this.state.answers.length;
+              this.state.answers = this.state.answers.filter(a => {
+                if (!targetTryoutIds.has(a.tryoutId)) return true;
+                if (this.pendingScoreTryoutIds.has(a.tryoutId)) return true;
+                const k = `${a.tryoutId}:${a.studentId}`;
+                return cloudRespKeys.has(k) || cloudScoreKeys.has(k);
+              });
+              if (this.state.answers.length !== beforeAnsCount) {
+                changed = true;
+              }
+            }
           }
         }
       }
@@ -1951,6 +1985,7 @@ export class DatabaseService {
           scope: targetScope,
           studentId: targetStudentId,
           tables: opts.tables,
+          tryoutIds: opts.tryoutIds,
         });
         if (!cloudState) return;
 
@@ -2044,61 +2079,80 @@ export class DatabaseService {
       // 1. Pull awal (otomatis ter-coalesce dengan initSupabaseSync jika masih berjalan)
       this.pullFromCloud();
 
-      // 2. Subscribe Realtime Supabase selektif per tabel yang berubah (debounce 2000ms)
-      this.realtimeChannel = sdb.subscribeToChanges((changedTable: string) => {
-        if (this.isPushingCloud) return;
-        const { scope, studentId } = this.getActiveSyncScope();
-        const relevantTables = getTablesForScope(scope, studentId);
-        if (!relevantTables.has(changedTable)) return;
+      // 2. Subscribe Realtime Supabase selektif per tabel & tryout_id yang berubah (debounce 2000ms)
+      this.realtimeChannel = sdb.subscribeToChanges(
+        (changedTable: string, changedTryoutId?: string) => {
+          if (this.isPushingCloud) return;
+          const { scope, studentId } = this.getActiveSyncScope();
+          const relevantTables = getTablesForScope(scope, studentId);
+          if (!relevantTables.has(changedTable)) return;
 
-        this.pendingRealtimeTables.add(changedTable);
-        if (this.realtimeDebounceTimer) clearTimeout(this.realtimeDebounceTimer);
-        this.realtimeDebounceTimer = setTimeout(() => {
-          const tablesToFetch = Array.from(this.pendingRealtimeTables);
-          this.pendingRealtimeTables.clear();
-          if (tablesToFetch.length > 0) {
-            const latestCtx = this.getActiveSyncScope();
-            this.pullFromCloud({ scope: latestCtx.scope, studentId: latestCtx.studentId, tables: tablesToFetch, force: true });
-          }
-        }, 2000);
-      });
-
-      // 3. Pull saat tab/window difokuskan kembali HANYA jika sudah melewati cooldown 3 menit
-      if (typeof window !== 'undefined') {
-        const FOCUS_COOLDOWN_MS = 180_000;
-        this.focusSyncHandler = () => {
-          if (!this.isPushingCloud && Date.now() - this.lastPullAt >= FOCUS_COOLDOWN_MS) {
-            const { scope } = this.getActiveSyncScope();
-            if (scope !== 'PUBLIC_AUTH') {
-              this.pullFromCloud({ force: true });
+          this.pendingRealtimeTables.add(changedTable);
+          if (changedTable === 'answers' || changedTable === 'scores' || changedTable === 'responses') {
+            if (changedTryoutId && isValidUuid(changedTryoutId)) {
+              this.pendingRealtimeTryoutIds.add(changedTryoutId);
+            } else {
+              this.pendingRealtimeRequiresFullTryouts = true;
             }
+          }
+
+          if (this.realtimeDebounceTimer) clearTimeout(this.realtimeDebounceTimer);
+          this.realtimeDebounceTimer = setTimeout(() => {
+            const tablesToFetch = Array.from(this.pendingRealtimeTables);
+            const scopedTryoutIds =
+              !this.pendingRealtimeRequiresFullTryouts && this.pendingRealtimeTryoutIds.size > 0
+                ? Array.from(this.pendingRealtimeTryoutIds)
+                : undefined;
+            this.pendingRealtimeTables.clear();
+            this.pendingRealtimeTryoutIds.clear();
+            this.pendingRealtimeRequiresFullTryouts = false;
+            if (tablesToFetch.length > 0) {
+              const latestCtx = this.getActiveSyncScope();
+              this.pullFromCloud({
+                scope: latestCtx.scope,
+                studentId: latestCtx.studentId,
+                tables: tablesToFetch,
+                tryoutIds: scopedTryoutIds,
+                force: true,
+              });
+            }
+          }, 2000);
+        },
+        (status: string) => {
+          this.isRealtimeSubscribed = status === 'SUBSCRIBED';
+        }
+      );
+
+      // 3. Pull saat tab/window difokuskan kembali HANYA jika Realtime tidak aktif & cooldown 10 menit terlewati
+      if (typeof window !== 'undefined') {
+        const FOCUS_COOLDOWN_MS = 600_000;
+        const handleFallbackFocusSync = () => {
+          if (this.isRealtimeSubscribed || this.isPushingCloud) return;
+          if (Date.now() - this.lastPullAt < FOCUS_COOLDOWN_MS) return;
+          const { scope } = this.getActiveSyncScope();
+          if (scope !== 'PUBLIC_AUTH') {
+            this.pullFromCloud({ force: true });
           }
         };
+        this.focusSyncHandler = handleFallbackFocusSync;
         this.visibilitySyncHandler = () => {
-          if (
-            document.visibilityState === 'visible' &&
-            !this.isPushingCloud &&
-            Date.now() - this.lastPullAt >= FOCUS_COOLDOWN_MS
-          ) {
-            const { scope } = this.getActiveSyncScope();
-            if (scope !== 'PUBLIC_AUTH') {
-              this.pullFromCloud({ force: true });
-            }
+          if (document.visibilityState === 'visible') {
+            handleFallbackFocusSync();
           }
         };
         window.addEventListener('focus', this.focusSyncHandler);
         document.addEventListener('visibilitychange', this.visibilitySyncHandler);
       }
 
-      // 4. Polling fallback hemat kuota (setiap 5 menit, hanya untuk rute terotentikasi / monitoring)
+      // 4. Polling fallback hemat kuota (setiap 10 menit, HANYA jika WebSocket Realtime belum SUBSCRIBED)
       this.syncInterval = setInterval(() => {
-        if (!this.isPushingCloud && document.visibilityState === 'visible') {
+        if (!this.isRealtimeSubscribed && !this.isPushingCloud && document.visibilityState === 'visible') {
           const { scope } = this.getActiveSyncScope();
-          if (scope !== 'PUBLIC_AUTH' && Date.now() - this.lastPullAt >= 240_000) {
+          if (scope !== 'PUBLIC_AUTH' && Date.now() - this.lastPullAt >= 600_000) {
             this.pullFromCloud({ force: true });
           }
         }
-      }, 300_000);
+      }, 600_000);
     }
 
     // Return cleanup function
@@ -2110,6 +2164,9 @@ export class DatabaseService {
           this.realtimeDebounceTimer = null;
         }
         this.pendingRealtimeTables.clear();
+        this.pendingRealtimeTryoutIds.clear();
+        this.pendingRealtimeRequiresFullTryouts = false;
+        this.isRealtimeSubscribed = false;
         if (this.syncInterval) {
           clearInterval(this.syncInterval);
           this.syncInterval = null;
